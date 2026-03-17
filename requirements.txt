@@ -1,0 +1,22 @@
+# Core numeric/data stack
+numpy
+pandas
+scipy
+scikit-learn
+pyarrow
+
+# ML frameworks
+torch
+tensorflow
+
+# Quantum and circuit tooling
+pennylane
+tensorcircuit
+
+# Graphing, plotting, and utilities
+networkx
+matplotlib
+tqdm
+
+# Test runner
+pytest
