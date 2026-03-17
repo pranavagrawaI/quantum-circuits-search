@@ -53,4 +53,5 @@ Optional overrides:
 ```bash
 python scripts/build_v0_dataset.py run-all --artifact-root artifacts/v0_custom --global-seed 12345
 python scripts/build_v0_dataset.py run-all --include-qubit-8
+python scripts/build_v0_dataset.py run-all --pair-mode matched_budget --artifact-root artifacts/v0.1_hard
 ```

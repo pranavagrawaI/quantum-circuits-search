@@ -25,11 +25,22 @@ class V0Config:
     gaussian_kernel_sigma: float = 0.01
 
     target_accepted_pairs_total: int = 8000
+    pair_mode: str = "legacy_mix"
     near_pair_ratio: float = 0.60
     random_pair_ratio: float = 0.30
     anchor_pair_ratio: float = 0.10
     anchor_fraction: float = 0.10
     max_pair_attempt_factor: int = 5
+    matched_gate_tolerance: int = 0
+    matched_two_qubit_tolerance: int = 0
+    matched_depth_tolerance: int = 1
+    matched_exact_budget_ratio: float = 0.50
+    matched_mutation_ratio: float = 0.30
+    matched_random_ratio: float = 0.20
+    mutation_attempts_per_anchor: int = 8
+    enable_experimental_cz_shift: bool = False
+    allow_mutation_of_mutation: bool = False
+    hard_near_budget_depth_only: bool = True
 
     train_ratio: float = 0.70
     val_ratio: float = 0.15

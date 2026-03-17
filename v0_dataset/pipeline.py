@@ -12,11 +12,20 @@ from scipy.stats import kendalltau, spearmanr
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, roc_auc_score
 
-from v0_dataset.circuit import build_circuit_rows, parse_gate_list
+from v0_dataset.circuit import build_circuit_rows, circuit_signature, parse_gate_list
 from v0_dataset.config import V0Config
 from v0_dataset.exp2 import Exp2Oracle, estimate_exp1_proxy
-from v0_dataset.io import ensure_dir, read_parquet, update_manifest, write_parquet
-from v0_dataset.pairs import build_pairs_for_group
+from v0_dataset.io import (
+    ensure_dir,
+    load_manifest,
+    read_parquet,
+    update_manifest,
+    write_parquet,
+)
+from v0_dataset.pairs import (
+    build_pairs_for_group,
+    generate_mutation_rows_for_group,
+)
 
 
 def _utc_now() -> str:
@@ -40,6 +49,77 @@ def initialize_manifest(cfg: V0Config) -> None:
         "stages": {},
     }
     update_manifest(cfg.manifest_path, payload)
+
+
+def _ensure_circuit_defaults(circuits: pd.DataFrame) -> pd.DataFrame:
+    circuits = circuits.copy()
+    defaults: dict[str, Any] = {
+        "origin_type": "generated",
+        "parent_circuit_id": None,
+        "mutation_op": None,
+        "lineage_depth": 0,
+    }
+    for col, default in defaults.items():
+        if col not in circuits.columns:
+            circuits[col] = default
+        else:
+            circuits[col] = circuits[col].where(pd.notna(circuits[col]), default)
+    return circuits
+
+
+def _estimate_exp2_for_indices(
+    circuits: pd.DataFrame, cfg: V0Config, indices: list[int] | None = None
+) -> pd.DataFrame:
+    circuits = circuits.copy()
+    max_m = max(cfg.m_tiers)
+    oracle = Exp2Oracle(
+        base_seed=cfg.stage_seed("estimate"),
+        max_m=max_m,
+        sigma=cfg.gaussian_kernel_sigma,
+    )
+
+    for m in cfg.m_tiers:
+        estimate_col = f"exp2_m{m}"
+        stderr_col = f"exp2_stderr_m{m}"
+        if estimate_col not in circuits.columns:
+            circuits[estimate_col] = np.nan
+        if stderr_col not in circuits.columns:
+            circuits[stderr_col] = np.nan
+
+    if indices is None:
+        target_indices = list(circuits.index)
+    else:
+        target_indices = [int(idx) for idx in indices]
+
+    for idx in target_indices:
+        row = circuits.loc[idx]
+        gate_list = parse_gate_list(row["gate_list_json"])
+        circuit_id = str(row["circuit_id"])
+        num_qubits = int(row["num_qubits"])
+        for m in cfg.m_tiers:
+            out = oracle.estimate_exp2(
+                circuit_id=circuit_id,
+                gate_list=gate_list,
+                num_qubits=num_qubits,
+                m=int(m),
+            )
+            circuits.at[idx, f"exp2_m{m}"] = float(out.estimate)
+            circuits.at[idx, f"exp2_stderr_m{m}"] = float(out.stderr)
+
+    circuits["exp2_primary"] = circuits[f"exp2_m{max_m}"]
+    return circuits
+
+
+def _seed_signatures_by_qubit(
+    circuits: pd.DataFrame,
+) -> dict[int, set[tuple[tuple[Any, ...], ...]]]:
+    out: dict[int, set[tuple[tuple[Any, ...], ...]]] = {}
+    for row in circuits[["num_qubits", "gate_list_json"]].to_dict("records"):
+        qubit = int(row["num_qubits"])
+        out.setdefault(qubit, set()).add(
+            circuit_signature(parse_gate_list(row["gate_list_json"]))
+        )
+    return out
 
 
 def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
@@ -82,33 +162,14 @@ def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
 
 
 def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
-    circuits = read_parquet(cfg.circuits_path)
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
+    circuits = _estimate_exp2_for_indices(circuits, cfg=cfg)
     max_m = max(cfg.m_tiers)
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("estimate"),
         max_m=max_m,
         sigma=cfg.gaussian_kernel_sigma,
     )
-
-    for m in cfg.m_tiers:
-        circuits[f"exp2_m{m}"] = np.nan
-        circuits[f"exp2_stderr_m{m}"] = np.nan
-
-    for idx, row in circuits.iterrows():
-        gate_list = parse_gate_list(row["gate_list_json"])
-        circuit_id = str(row["circuit_id"])
-        num_qubits = int(row["num_qubits"])
-        for m in cfg.m_tiers:
-            out = oracle.estimate_exp2(
-                circuit_id=circuit_id,
-                gate_list=gate_list,
-                num_qubits=num_qubits,
-                m=int(m),
-            )
-            circuits.at[idx, f"exp2_m{m}"] = float(out.estimate)
-            circuits.at[idx, f"exp2_stderr_m{m}"] = float(out.stderr)
-
-    circuits["exp2_primary"] = circuits[f"exp2_m{max_m}"]
     write_parquet(circuits, cfg.circuits_path)
 
     per_qubit_schedule = {
@@ -250,13 +311,50 @@ def _pair_targets_by_group(
 
 
 def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
-    circuits = read_parquet(cfg.circuits_path)
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
+    if not cfg.allow_mutation_of_mutation:
+        circuits = circuits[circuits["origin_type"] != "mutation"].copy()
     if "split" not in circuits.columns or (circuits["split"] == "").all():
         raise RuntimeError(
             "Circuit split is missing. Run `split` stage before `build-pairs`."
         )
 
     targets = _pair_targets_by_group(circuits, cfg)
+    if cfg.pair_mode == "matched_budget":
+        seen_signatures = _seed_signatures_by_qubit(circuits)
+        existing_ids = set(circuits["circuit_id"].astype(str).tolist())
+        mutation_rows: list[dict[str, Any]] = []
+
+        for (split, qubit), target in sorted(targets.items()):
+            if int(target) <= 0:
+                continue
+            group_df = circuits[
+                (circuits["split"] == split) & (circuits["num_qubits"] == qubit)
+            ].copy()
+            mutation_rows.extend(
+                generate_mutation_rows_for_group(
+                    group_df=group_df,
+                    target_accepts=int(target),
+                    cfg=cfg,
+                    seed=cfg.stage_seed("pairs")
+                    + (int(qubit) * 5000)
+                    + {"train": 101, "val": 202, "test": 303}.get(str(split), 909),
+                    seen_signatures_by_qubit=seen_signatures,
+                    existing_ids=existing_ids,
+                )
+            )
+
+        if mutation_rows:
+            mutation_df = pd.DataFrame(mutation_rows)
+            circuits = pd.concat([circuits, mutation_df], ignore_index=True)
+            new_indices = list(range(len(circuits) - len(mutation_df), len(circuits)))
+            circuits = _estimate_exp2_for_indices(circuits, cfg=cfg, indices=new_indices)
+    write_parquet(
+        circuits.sort_values(["num_qubits", "split", "circuit_id"]).reset_index(drop=True),
+        cfg.circuits_path,
+    )
+    circuits = read_parquet(cfg.circuits_path)
+
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("pairs"),
         max_m=max(cfg.m_tiers),
@@ -264,11 +362,15 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     )
 
     pair_rows: list[dict[str, Any]] = []
+    per_group_targets: dict[str, dict[str, int]] = {}
+    per_group_accepted: dict[str, dict[str, int]] = {}
+    per_group_underfill: dict[str, dict[str, int]] = {}
+    total_underfill = 0
     for (split, qubit), target in sorted(targets.items()):
         group_df = circuits[
             (circuits["split"] == split) & (circuits["num_qubits"] == qubit)
         ].copy()
-        rows = build_pairs_for_group(
+        result = build_pairs_for_group(
             group_df=group_df,
             cfg=cfg,
             oracle=oracle,
@@ -277,7 +379,19 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
             + (int(qubit) * 1000)
             + {"train": 11, "val": 22, "test": 33}.get(str(split), 99),
         )
-        pair_rows.extend(rows)
+        pair_rows.extend(result.rows)
+        group_key = f"{split}_q{int(qubit)}"
+        if result.target_source_counts:
+            per_group_targets[group_key] = {
+                str(k): int(v) for k, v in result.target_source_counts.items()
+            }
+            per_group_accepted[group_key] = {
+                str(k): int(v) for k, v in result.accepted_source_counts.items()
+            }
+            per_group_underfill[group_key] = {
+                str(k): int(v) for k, v in result.underfill_source_counts.items()
+            }
+            total_underfill += int(result.total_underfill)
 
     pairs = pd.DataFrame(pair_rows)
     if pairs.empty:
@@ -296,6 +410,13 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                 "seed_schedule_json",
                 "ci_low",
                 "ci_high",
+                "pair_source",
+                "budget_bucket",
+                "anchor_circuit_id",
+                "mutation_op",
+                "delta_gate_count",
+                "delta_two_qubit_count",
+                "delta_depth",
             ]
         )
 
@@ -309,6 +430,29 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     if not pairs.empty:
         g = pairs.groupby(["split", "num_qubits", "status"]).size()
         by_bucket = {f"{k[0]}_q{k[1]}_{k[2]}": int(v) for k, v in g.to_dict().items()}
+    pair_source_counts = {}
+    if not pairs.empty and "pair_source" in pairs.columns:
+        pair_source_counts = {
+            str(k): int(v) for k, v in pairs["pair_source"].value_counts().to_dict().items()
+        }
+    accepted_source_counts = {}
+    if not pairs.empty and "pair_source" in pairs.columns:
+        accepted_source_counts = {
+            str(k): int(v)
+            for k, v in pairs[pairs["status"] == "accepted"]["pair_source"]
+            .value_counts()
+            .to_dict()
+            .items()
+        }
+    accepted_budget_counts = {}
+    if not pairs.empty and "budget_bucket" in pairs.columns:
+        accepted_budget_counts = {
+            str(k): int(v)
+            for k, v in pairs[pairs["status"] == "accepted"]["budget_bucket"]
+            .value_counts()
+            .to_dict()
+            .items()
+        }
 
     update_manifest(
         cfg.manifest_path,
@@ -320,6 +464,14 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                     "uncertain_pairs": uncertain,
                     "unresolved_fraction": unresolved_fraction,
                     "by_bucket": by_bucket,
+                    "pair_mode": cfg.pair_mode,
+                    "pair_source_counts": pair_source_counts,
+                    "accepted_source_counts": accepted_source_counts,
+                    "accepted_budget_counts": accepted_budget_counts,
+                    "target_source_counts_by_group": per_group_targets,
+                    "accepted_source_counts_by_group": per_group_accepted,
+                    "underfill_source_counts_by_group": per_group_underfill,
+                    "total_underfill": int(total_underfill),
                     "target_accepted_pairs_total": cfg.target_accepted_pairs_total,
                 }
             }
@@ -450,14 +602,50 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
         pair_total += t
     pair_agreement = float(agree_total / pair_total) if pair_total > 0 else float("nan")
 
+    manifest = load_manifest(cfg.manifest_path)
+    build_pairs_stage = manifest.get("stages", {}).get("build-pairs", {})
     unresolved_fraction = None
+    pair_source_counts: dict[str, int] | None = None
+    accepted_source_counts: dict[str, int] | None = None
+    accepted_budget_counts: dict[str, int] | None = None
+    target_source_counts_by_group: dict[str, dict[str, int]] | None = None
+    accepted_source_counts_by_group: dict[str, dict[str, int]] | None = None
+    underfill_source_counts_by_group: dict[str, dict[str, int]] | None = None
+    total_underfill = build_pairs_stage.get("total_underfill")
     if cfg.pairs_path.exists():
         pairs = read_parquet(cfg.pairs_path)
         if not pairs.empty:
             unresolved_fraction = float((pairs["status"] == "uncertain").mean())
+            if "pair_source" in pairs.columns:
+                pair_source_counts = {
+                    str(k): int(v)
+                    for k, v in pairs["pair_source"].value_counts().to_dict().items()
+                }
+                accepted_source_counts = {
+                    str(k): int(v)
+                    for k, v in pairs[pairs["status"] == "accepted"]["pair_source"]
+                    .value_counts()
+                    .to_dict()
+                    .items()
+                }
+            if "budget_bucket" in pairs.columns:
+                accepted_budget_counts = {
+                    str(k): int(v)
+                    for k, v in pairs[pairs["status"] == "accepted"]["budget_bucket"]
+                    .value_counts()
+                    .to_dict()
+                    .items()
+                }
+    if build_pairs_stage:
+        target_source_counts_by_group = build_pairs_stage.get("target_source_counts_by_group")
+        accepted_source_counts_by_group = build_pairs_stage.get("accepted_source_counts_by_group")
+        underfill_source_counts_by_group = build_pairs_stage.get("underfill_source_counts_by_group")
 
     lines = [
         "# V0 Label Stability Audit",
+        "",
+        "Controlled test: matched-budget mode asks whether structure predicts"
+        " expressibility ranking once resource budget is held fixed.",
         "",
         f"Generated at: {_utc_now()}",
         f"Gold subset size: {len(gold_df)}",
@@ -481,6 +669,32 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                 "",
             ]
         )
+    if pair_source_counts:
+        lines.extend(["## Pair Sources"])
+        for key, value in sorted(pair_source_counts.items()):
+            lines.append(f"- {key}: {value}")
+        lines.append("")
+    if accepted_source_counts or accepted_budget_counts or total_underfill is not None:
+        lines.extend(["## Hard-Mode Coverage"])
+        if accepted_source_counts:
+            for key, value in sorted(accepted_source_counts.items()):
+                lines.append(f"- Accepted `{key}` pairs: {value}")
+        if accepted_budget_counts:
+            for key, value in sorted(accepted_budget_counts.items()):
+                lines.append(f"- Accepted `{key}` budget bucket: {value}")
+        if total_underfill is not None:
+            lines.append(f"- Total underfill: {int(total_underfill)}")
+        lines.append("")
+    if target_source_counts_by_group or accepted_source_counts_by_group or underfill_source_counts_by_group:
+        lines.extend(["## Per-Bucket Hard Targets"])
+        for group_key in sorted((target_source_counts_by_group or {}).keys()):
+            targets = (target_source_counts_by_group or {}).get(group_key, {})
+            accepted_by_source = (accepted_source_counts_by_group or {}).get(group_key, {})
+            underfill_by_source = (underfill_source_counts_by_group or {}).get(group_key, {})
+            lines.append(f"- {group_key} targets: {targets}")
+            lines.append(f"- {group_key} accepted: {accepted_by_source}")
+            lines.append(f"- {group_key} underfill: {underfill_by_source}")
+        lines.append("")
 
     with open(cfg.audit_report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -501,6 +715,13 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                     "kendall": tau,
                     "pairwise_agreement": pair_agreement,
                     "unresolved_fraction": unresolved_fraction,
+                    "pair_source_counts": pair_source_counts,
+                    "accepted_source_counts": accepted_source_counts,
+                    "accepted_budget_counts": accepted_budget_counts,
+                    "target_source_counts_by_group": target_source_counts_by_group,
+                    "accepted_source_counts_by_group": accepted_source_counts_by_group,
+                    "underfill_source_counts_by_group": underfill_source_counts_by_group,
+                    "total_underfill": total_underfill,
                     "seed_schedule": gold_seed_schedule,
                 }
             }
@@ -519,8 +740,39 @@ def _wilson_lower_bound(successes: int, n: int, z: float = 1.959963984540054) ->
     return float((center - radius) / denom)
 
 
+def _fit_baseline_family(
+    train: pd.DataFrame, test: pd.DataFrame, feature_cols: list[str]
+) -> dict[str, Any]:
+    X_train = train[feature_cols].to_numpy(dtype=float)
+    y_train = train["label"].to_numpy(dtype=int)
+    X_test = test[feature_cols].to_numpy(dtype=float)
+    y_test = test["label"].to_numpy(dtype=int)
+
+    clf = LogisticRegression(max_iter=1000, solver="lbfgs")
+    clf.fit(X_train, y_train)
+
+    y_prob = clf.predict_proba(X_test)[:, 1]
+    y_pred = (y_prob >= 0.5).astype(int)
+
+    acc = float(accuracy_score(y_test, y_pred))
+    successes = int((y_pred == y_test).sum())
+    n_test = int(len(y_test))
+    wilson_lb = _wilson_lower_bound(successes=successes, n=n_test)
+    auroc = float(roc_auc_score(y_test, y_prob)) if len(np.unique(y_test)) > 1 else float("nan")
+
+    return {
+        "train_pairs": int(len(train)),
+        "test_pairs": int(len(test)),
+        "accuracy": acc,
+        "auroc": auroc,
+        "wilson_lower_bound": wilson_lb,
+        "beats_chance_by_wilson": bool(wilson_lb > 0.5),
+        "feature_columns": feature_cols,
+    }
+
+
 def run_baseline(cfg: V0Config) -> dict[str, Any]:
-    circuits = read_parquet(cfg.circuits_path)
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     pairs = read_parquet(cfg.pairs_path)
 
     if pairs.empty:
@@ -536,9 +788,15 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
         "depth",
         "single_qubit_count",
         "two_qubit_count",
-        "dag_nodes",
-        "dag_edges",
         "dag_density",
+        "dag_in_degree_mean_norm",
+        "dag_in_degree_max_norm",
+        "dag_out_degree_mean_norm",
+        "dag_out_degree_max_norm",
+        "layer_width_mean_norm",
+        "layer_width_max_norm",
+        "path_depth_mean_norm",
+        "path_depth_std_norm",
     ]
     meta = circuits[meta_cols].copy()
 
@@ -555,9 +813,15 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
             "depth": "depth_i",
             "single_qubit_count": "single_qubit_count_i",
             "two_qubit_count": "two_qubit_count_i",
-            "dag_nodes": "dag_nodes_i",
-            "dag_edges": "dag_edges_i",
             "dag_density": "dag_density_i",
+            "dag_in_degree_mean_norm": "dag_in_degree_mean_norm_i",
+            "dag_in_degree_max_norm": "dag_in_degree_max_norm_i",
+            "dag_out_degree_mean_norm": "dag_out_degree_mean_norm_i",
+            "dag_out_degree_max_norm": "dag_out_degree_max_norm_i",
+            "layer_width_mean_norm": "layer_width_mean_norm_i",
+            "layer_width_max_norm": "layer_width_max_norm_i",
+            "path_depth_mean_norm": "path_depth_mean_norm_i",
+            "path_depth_std_norm": "path_depth_std_norm_i",
         }
     )
 
@@ -574,27 +838,51 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
             "depth": "depth_j",
             "single_qubit_count": "single_qubit_count_j",
             "two_qubit_count": "two_qubit_count_j",
-            "dag_nodes": "dag_nodes_j",
-            "dag_edges": "dag_edges_j",
             "dag_density": "dag_density_j",
+            "dag_in_degree_mean_norm": "dag_in_degree_mean_norm_j",
+            "dag_in_degree_max_norm": "dag_in_degree_max_norm_j",
+            "dag_out_degree_mean_norm": "dag_out_degree_mean_norm_j",
+            "dag_out_degree_max_norm": "dag_out_degree_max_norm_j",
+            "layer_width_mean_norm": "layer_width_mean_norm_j",
+            "layer_width_max_norm": "layer_width_max_norm_j",
+            "path_depth_mean_norm": "path_depth_mean_norm_j",
+            "path_depth_std_norm": "path_depth_std_norm_j",
         }
     )
 
-    feature_cols = []
-    for base in [
+    size_features = [
         "gate_count",
         "depth",
         "single_qubit_count",
         "two_qubit_count",
-        "dag_nodes",
-        "dag_edges",
+    ]
+    structure_features = [
         "dag_density",
-    ]:
+        "dag_in_degree_mean_norm",
+        "dag_in_degree_max_norm",
+        "dag_out_degree_mean_norm",
+        "dag_out_degree_max_norm",
+        "layer_width_mean_norm",
+        "layer_width_max_norm",
+        "path_depth_mean_norm",
+        "path_depth_std_norm",
+    ]
+    for base in size_features + structure_features:
         col = f"delta_{base}"
         merged[col] = merged[f"{base}_i"] - merged[f"{base}_j"]
-        feature_cols.append(col)
 
-    merged = merged.dropna(subset=feature_cols + ["label", "split"])
+    feature_families = {
+        "size_only": [f"delta_{base}" for base in size_features],
+        "structure_only": [f"delta_{base}" for base in structure_features],
+    }
+    feature_families["all_features"] = (
+        feature_families["size_only"] + feature_families["structure_only"]
+    )
+
+    required_cols = ["label", "split"]
+    for cols in feature_families.values():
+        required_cols.extend(cols)
+    merged = merged.dropna(subset=sorted(set(required_cols)))
     train = merged[merged["split"] == "train"]
     test = merged[merged["split"] == "test"]
 
@@ -605,36 +893,25 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
             "Training labels contain a single class; cannot train baseline classifier"
         )
 
-    X_train = train[feature_cols].to_numpy(dtype=float)
-    y_train = train["label"].to_numpy(dtype=int)
-    X_test = test[feature_cols].to_numpy(dtype=float)
-    y_test = test["label"].to_numpy(dtype=int)
-
-    clf = LogisticRegression(max_iter=1000, solver="lbfgs")
-    clf.fit(X_train, y_train)
-
-    y_prob = clf.predict_proba(X_test)[:, 1]
-    y_pred = (y_prob >= 0.5).astype(int)
-
-    acc = float(accuracy_score(y_test, y_pred))
-    successes = int((y_pred == y_test).sum())
-    n_test = int(len(y_test))
-    wilson_lb = _wilson_lower_bound(successes=successes, n=n_test)
-
-    if len(np.unique(y_test)) > 1:
-        auroc = float(roc_auc_score(y_test, y_prob))
-    else:
-        auroc = float("nan")
-
     metrics = {
         "generated_at": _utc_now(),
-        "train_pairs": int(len(train)),
-        "test_pairs": int(len(test)),
-        "accuracy": acc,
-        "auroc": auroc,
-        "wilson_lower_bound": wilson_lb,
-        "beats_chance_by_wilson": bool(wilson_lb > 0.5),
-        "feature_columns": feature_cols,
+        "size_only": _fit_baseline_family(
+            train=train, test=test, feature_cols=feature_families["size_only"]
+        ),
+        "structure_only": _fit_baseline_family(
+            train=train, test=test, feature_cols=feature_families["structure_only"]
+        ),
+        "all_features": _fit_baseline_family(
+            train=train, test=test, feature_cols=feature_families["all_features"]
+        ),
+    }
+    metrics["diagnostics"] = {
+        "delta_shortcut": float(
+            metrics["all_features"]["accuracy"] - metrics["structure_only"]["accuracy"]
+        ),
+        "delta_size": float(
+            metrics["all_features"]["accuracy"] - metrics["size_only"]["accuracy"]
+        ),
     }
 
     with open(cfg.baseline_metrics_path, "w", encoding="utf-8") as f:
@@ -642,19 +919,39 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
 
     if cfg.audit_report_path.exists():
         with open(cfg.audit_report_path, "a", encoding="utf-8") as f:
-            f.write("\n## Baseline\n")
-            f.write(f"- Train pairs: {metrics['train_pairs']}\n")
-            f.write(f"- Test pairs: {metrics['test_pairs']}\n")
-            f.write(f"- Accuracy: {metrics['accuracy']:.6f}\n")
-            if not np.isnan(metrics["auroc"]):
-                f.write(f"- AUROC: {metrics['auroc']:.6f}\n")
-            else:
-                f.write("- AUROC: NaN\n")
+            f.write("\n## Baselines\n")
+            for family in ["size_only", "structure_only", "all_features"]:
+                family_metrics = metrics[family]
+                f.write(f"### {family}\n")
+                f.write(f"- Train pairs: {family_metrics['train_pairs']}\n")
+                f.write(f"- Test pairs: {family_metrics['test_pairs']}\n")
+                f.write(f"- Accuracy: {family_metrics['accuracy']:.6f}\n")
+                if not np.isnan(family_metrics["auroc"]):
+                    f.write(f"- AUROC: {family_metrics['auroc']:.6f}\n")
+                else:
+                    f.write("- AUROC: NaN\n")
+                f.write(
+                    "- Wilson lower bound (95%): "
+                    f"{family_metrics['wilson_lower_bound']:.6f}\n"
+                )
+                f.write(
+                    "- Beats chance (Wilson > 0.5): "
+                    f"{family_metrics['beats_chance_by_wilson']}\n"
+                )
+            f.write("## Shortcut Diagnostics\n")
             f.write(
-                f"- Wilson lower bound (95%): {metrics['wilson_lower_bound']:.6f}\n"
+                f"- Delta shortcut (all - structure_only): "
+                f"{metrics['diagnostics']['delta_shortcut']:.6f}\n"
             )
             f.write(
-                f"- Beats chance (Wilson > 0.5): {metrics['beats_chance_by_wilson']}\n"
+                f"- Delta size (all - size_only): "
+                f"{metrics['diagnostics']['delta_size']:.6f}\n"
+            )
+            f.write("- Interpretation: lower size-only is desirable.\n")
+            f.write("- Interpretation: competitive structure-only is desirable.\n")
+            f.write("- Interpretation: smaller delta_shortcut is desirable.\n")
+            f.write(
+                "- Interpretation: a larger drop in delta_size versus legacy suggests shortcut removal.\n"
             )
 
     update_manifest(
@@ -663,7 +960,7 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
             "stages": {
                 "baseline": {
                     "completed_at": _utc_now(),
-                    **metrics,
+                    "metrics": metrics,
                 }
             }
         },
@@ -695,6 +992,21 @@ def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
         "gate_matrix_json",
         "adjacency_matrix_json",
         "seed_gen",
+        "origin_type",
+        "parent_circuit_id",
+        "mutation_op",
+        "lineage_depth",
+        "dag_nodes",
+        "dag_edges",
+        "dag_density",
+        "dag_in_degree_mean_norm",
+        "dag_in_degree_max_norm",
+        "dag_out_degree_mean_norm",
+        "dag_out_degree_max_norm",
+        "layer_width_mean_norm",
+        "layer_width_max_norm",
+        "path_depth_mean_norm",
+        "path_depth_std_norm",
     }
     required_pair_cols = {
         "pair_id",
@@ -708,6 +1020,13 @@ def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
         "sample_budget_used",
         "status",
         "seed_schedule_json",
+        "pair_source",
+        "budget_bucket",
+        "anchor_circuit_id",
+        "mutation_op",
+        "delta_gate_count",
+        "delta_two_qubit_count",
+        "delta_depth",
     }
 
     missing_c = sorted(required_circuit_cols - set(circuits.columns))

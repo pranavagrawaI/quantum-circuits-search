@@ -94,6 +94,138 @@ def validate_circuit(gate_list: list[dict[str, Any]], num_qubits: int) -> None:
         raise ValueError("Circuit must touch all qubits at least once")
 
 
+def _clone_gate_list(gate_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": str(gate["name"]),
+            "act_on": [int(q) for q in gate["act_on"]],
+            "parametric": bool(gate.get("parametric", gate["name"] == "U3")),
+        }
+        for gate in gate_list
+    ]
+
+
+def gate_qubits(gate: dict[str, Any]) -> set[int]:
+    return {int(q) for q in gate["act_on"]}
+
+
+def _adjacent_disjoint_indices(
+    gate_list: list[dict[str, Any]],
+) -> list[tuple[int, int]]:
+    out = []
+    for idx in range(len(gate_list) - 1):
+        if gate_qubits(gate_list[idx]).isdisjoint(gate_qubits(gate_list[idx + 1])):
+            out.append((idx, idx + 1))
+    return out
+
+
+def swap_adjacent_commuting(
+    gate_list: list[dict[str, Any]], rng: np.random.Generator
+) -> list[dict[str, Any]] | None:
+    candidates = _adjacent_disjoint_indices(gate_list)
+    if not candidates:
+        return None
+
+    left_idx, right_idx = candidates[int(rng.integers(0, len(candidates)))]
+    mutated = _clone_gate_list(gate_list)
+    mutated[left_idx], mutated[right_idx] = mutated[right_idx], mutated[left_idx]
+    return mutated
+
+
+def swap_commuting_u3_cz(
+    gate_list: list[dict[str, Any]], rng: np.random.Generator
+) -> list[dict[str, Any]] | None:
+    candidates = []
+    for idx in range(len(gate_list) - 1):
+        left = gate_list[idx]
+        right = gate_list[idx + 1]
+        names = {left["name"], right["name"]}
+        if names != {"U3", "CZ"}:
+            continue
+        if gate_qubits(left).isdisjoint(gate_qubits(right)):
+            candidates.append((idx, idx + 1))
+
+    if not candidates:
+        return None
+
+    left_idx, right_idx = candidates[int(rng.integers(0, len(candidates)))]
+    mutated = _clone_gate_list(gate_list)
+    mutated[left_idx], mutated[right_idx] = mutated[right_idx], mutated[left_idx]
+    return mutated
+
+
+def swap_u3_targets(
+    gate_list: list[dict[str, Any]], rng: np.random.Generator
+) -> list[dict[str, Any]] | None:
+    u3_indices = [idx for idx, gate in enumerate(gate_list) if gate["name"] == "U3"]
+    candidates = []
+    for pos_a in range(len(u3_indices)):
+        for pos_b in range(pos_a + 1, len(u3_indices)):
+            idx_a = u3_indices[pos_a]
+            idx_b = u3_indices[pos_b]
+            q_a = int(gate_list[idx_a]["act_on"][0])
+            q_b = int(gate_list[idx_b]["act_on"][0])
+            if q_a != q_b:
+                candidates.append((idx_a, idx_b))
+
+    if not candidates:
+        return None
+
+    idx_a, idx_b = candidates[int(rng.integers(0, len(candidates)))]
+    mutated = _clone_gate_list(gate_list)
+    q_a = int(mutated[idx_a]["act_on"][0])
+    q_b = int(mutated[idx_b]["act_on"][0])
+    mutated[idx_a]["act_on"] = [q_b]
+    mutated[idx_b]["act_on"] = [q_a]
+    return mutated
+
+
+def move_cz_one_step(
+    gate_list: list[dict[str, Any]], rng: np.random.Generator
+) -> list[dict[str, Any]] | None:
+    candidates = []
+    for idx, gate in enumerate(gate_list):
+        if gate["name"] != "CZ":
+            continue
+        if idx > 0 and gate_qubits(gate).isdisjoint(gate_qubits(gate_list[idx - 1])):
+            candidates.append((idx, idx - 1))
+        if idx + 1 < len(gate_list) and gate_qubits(gate).isdisjoint(
+            gate_qubits(gate_list[idx + 1])
+        ):
+            candidates.append((idx, idx + 1))
+
+    if not candidates:
+        return None
+
+    cz_idx, swap_idx = candidates[int(rng.integers(0, len(candidates)))]
+    mutated = _clone_gate_list(gate_list)
+    mutated[cz_idx], mutated[swap_idx] = mutated[swap_idx], mutated[cz_idx]
+    return mutated
+
+
+def mutation_operator_map() -> dict[str, Any]:
+    return enabled_mutation_operator_map(enable_experimental_cz_shift=False)
+
+
+def enabled_mutation_operator_map(
+    enable_experimental_cz_shift: bool = False,
+) -> dict[str, Any]:
+    ops = {
+        "swap_adjacent_commuting": swap_adjacent_commuting,
+        "swap_commuting_u3_cz": swap_commuting_u3_cz,
+        "swap_u3_targets": swap_u3_targets,
+    }
+    if enable_experimental_cz_shift:
+        ops["move_cz_one_step"] = move_cz_one_step
+    return ops
+
+
+def mutation_operator_names(
+    enable_experimental_cz_shift: bool = False,
+) -> set[str]:
+    return set(enabled_mutation_operator_map(enable_experimental_cz_shift))
+
+
 def _repair_missing_qubits(
     gate_list: list[dict[str, Any]], num_qubits: int, rng: np.random.Generator
 ) -> None:
@@ -105,13 +237,23 @@ def _repair_missing_qubits(
     if not missing:
         return
 
-    u3_positions = [idx for idx, gate in enumerate(gate_list) if gate["name"] == "U3"]
-    if not u3_positions:
-        u3_positions = list(range(len(gate_list)))
+    candidate_positions = [
+        idx for idx, gate in enumerate(gate_list) if gate["name"] == "U3"
+    ]
+    if len(candidate_positions) < len(missing):
+        candidate_positions.extend(
+            idx for idx in range(len(gate_list)) if idx not in candidate_positions
+        )
+    if len(candidate_positions) < len(missing):
+        raise ValueError("Circuit does not have enough gate slots to touch all qubits")
 
-    for q in missing:
-        idx = int(rng.integers(0, len(u3_positions)))
-        gate_list[u3_positions[idx]] = {
+    replacement_positions = [
+        int(candidate_positions[idx])
+        for idx in rng.permutation(len(candidate_positions))[: len(missing)]
+    ]
+
+    for q, pos in zip(missing, replacement_positions):
+        gate_list[pos] = {
             "name": "U3",
             "act_on": [int(q)],
             "parametric": True,
@@ -123,10 +265,18 @@ def generate_random_circuit(
     gate_count: int,
     rng: np.random.Generator,
 ) -> list[dict[str, Any]]:
-    edges = nearest_neighbor_edges(num_qubits)
-    gate_list: list[dict[str, Any]] = []
+    if gate_count < num_qubits:
+        raise ValueError(
+            "gate_count must be at least num_qubits to touch all qubits"
+        )
 
-    for _ in range(gate_count):
+    edges = nearest_neighbor_edges(num_qubits)
+    gate_list: list[dict[str, Any]] = [
+        {"name": "U3", "act_on": [int(q)], "parametric": True}
+        for q in range(num_qubits)
+    ]
+
+    for _ in range(gate_count - num_qubits):
         gate_type = "U3" if float(rng.random()) < 0.65 else "CZ"
         if gate_type == "U3":
             q = int(rng.integers(0, num_qubits))
@@ -141,9 +291,54 @@ def generate_random_circuit(
                 }
             )
 
+    gate_list = [
+        gate_list[int(idx)] for idx in rng.permutation(len(gate_list))
+    ]
     _repair_missing_qubits(gate_list, num_qubits, rng)
     validate_circuit(gate_list, num_qubits)
     return gate_list
+
+
+def build_circuit_row(
+    *,
+    circuit_id: str,
+    gate_list: list[dict[str, Any]],
+    num_qubits: int,
+    split: str,
+    seed_gen: int,
+    origin_type: str = "generated",
+    parent_circuit_id: str | None = None,
+    mutation_op: str | None = None,
+    lineage_depth: int = 0,
+) -> dict[str, Any]:
+    validate_circuit(gate_list, num_qubits)
+    metadata = compute_depth_and_counts(gate_list, num_qubits)
+    param_positions = [
+        idx for idx, gate in enumerate(gate_list) if gate["name"] == "U3"
+    ]
+    gate_matrix, adjacency_matrix, dag_stats = dag_encode(gate_list, num_qubits)
+
+    return {
+        "circuit_id": circuit_id,
+        "split": split,
+        "num_qubits": num_qubits,
+        "gate_count": len(gate_list),
+        "depth": metadata.depth,
+        "single_qubit_count": metadata.single_qubit_count,
+        "two_qubit_count": metadata.two_qubit_count,
+        "gate_list_json": json.dumps(gate_list, separators=(",", ":")),
+        "param_gate_positions_json": json.dumps(
+            param_positions, separators=(",", ":")
+        ),
+        "gate_matrix_json": json.dumps(gate_matrix, separators=(",", ":")),
+        "adjacency_matrix_json": json.dumps(adjacency_matrix, separators=(",", ":")),
+        "seed_gen": int(seed_gen),
+        "origin_type": origin_type,
+        "parent_circuit_id": parent_circuit_id,
+        "mutation_op": mutation_op,
+        "lineage_depth": int(lineage_depth),
+        **dag_stats,
+    }
 
 
 def build_circuit_rows(
@@ -177,35 +372,16 @@ def build_circuit_rows(
             continue
         seen.add(signature)
 
-        metadata = compute_depth_and_counts(gate_list, num_qubits)
-        param_positions = [
-            idx for idx, gate in enumerate(gate_list) if gate["name"] == "U3"
-        ]
-        gate_matrix, adjacency_matrix, dag_stats = dag_encode(gate_list, num_qubits)
         circuit_id = f"q{num_qubits}_{len(rows):04d}"
-
         rows.append(
-            {
-                "circuit_id": circuit_id,
-                "split": "",
-                "num_qubits": num_qubits,
-                "gate_count": len(gate_list),
-                "depth": metadata.depth,
-                "single_qubit_count": metadata.single_qubit_count,
-                "two_qubit_count": metadata.two_qubit_count,
-                "gate_list_json": json.dumps(gate_list, separators=(",", ":")),
-                "param_gate_positions_json": json.dumps(
-                    param_positions, separators=(",", ":")
-                ),
-                "gate_matrix_json": json.dumps(gate_matrix, separators=(",", ":")),
-                "adjacency_matrix_json": json.dumps(
-                    adjacency_matrix, separators=(",", ":")
-                ),
-                "seed_gen": seed,
-                "dag_nodes": dag_stats["dag_nodes"],
-                "dag_edges": dag_stats["dag_edges"],
-                "dag_density": dag_stats["dag_density"],
-            }
+            build_circuit_row(
+                circuit_id=circuit_id,
+                gate_list=gate_list,
+                num_qubits=num_qubits,
+                split="",
+                seed_gen=seed,
+                origin_type="generated",
+            )
         )
 
     return rows
