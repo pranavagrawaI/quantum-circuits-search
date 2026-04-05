@@ -34,6 +34,32 @@ def _log(message: str) -> None:
     print(f"[v0_dataset] {message}", flush=True)
 
 
+def _ensure_manifest_initialized(cfg: V0Config) -> None:
+    manifest = load_manifest(cfg.manifest_path)
+    payload: dict[str, Any] = {}
+    if not manifest.get("created_at"):
+        payload["created_at"] = _utc_now()
+    if manifest.get("config") != cfg.to_dict():
+        payload["config"] = cfg.to_dict()
+    if manifest.get("seed_derivation") != seed_derivation_recipe():
+        payload["seed_derivation"] = seed_derivation_recipe()
+    stage_seeds = {
+        "generate": cfg.stage_seed("generate"),
+        "estimate": cfg.stage_seed("estimate"),
+        "split": cfg.stage_seed("split"),
+        "pairs": cfg.stage_seed("pairs"),
+        "gold": cfg.stage_seed("gold"),
+        "baseline": cfg.stage_seed("baseline"),
+        "sampling": cfg.stage_seed("sampling"),
+    }
+    if manifest.get("stage_seeds") != stage_seeds:
+        payload["stage_seeds"] = stage_seeds
+    if "stages" not in manifest:
+        payload["stages"] = {}
+    if payload:
+        update_manifest(cfg.manifest_path, payload)
+
+
 def initialize_manifest(cfg: V0Config) -> None:
     ensure_dir(cfg.artifact_dir)
     payload = {
@@ -204,6 +230,7 @@ def _cached_exp2_estimate(row: pd.Series | dict[str, Any], m: int) -> float | No
 
 
 def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
+    _ensure_manifest_initialized(cfg)
     _log(
         f"generate-circuits: artifact_root={cfg.artifact_root} qubits={cfg.active_qubits} "
         f"circuits_per_qubit={cfg.circuits_per_qubit}"
@@ -248,6 +275,7 @@ def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
 
 
 def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
+    _ensure_manifest_initialized(cfg)
     _log(f"estimate-exp2: loading circuits from {cfg.circuits_path}")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     circuits = _estimate_exp2_for_indices(circuits, cfg=cfg, progress_label="estimate-exp2")
@@ -287,11 +315,12 @@ def _stratified_split_indices(
     rng = np.random.default_rng(seed)
     out = {"train": [], "val": [], "test": []}
 
-    tmp = group_df.copy()
+    tmp = group_df.copy().sort_values(["gate_count", "circuit_id"]).copy()
     tmp["gate_bin"] = ((tmp["gate_count"] - cfg.gate_count_min) // 4).astype(int)
 
     for _, sub in tmp.groupby("gate_bin"):
-        idx = sub.index.to_numpy(copy=True)
+        ordered_sub = sub.sort_values(["circuit_id"]).copy()
+        idx = ordered_sub.index.to_numpy(copy=True)
         rng.shuffle(idx)
 
         n = len(idx)
@@ -309,6 +338,7 @@ def _stratified_split_indices(
 
 
 def run_split(cfg: V0Config) -> pd.DataFrame:
+    _ensure_manifest_initialized(cfg)
     _log(f"split: assigning train/val/test for circuits in {cfg.circuits_path}")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     generated_mask = circuits["origin_type"] == "generated"
@@ -431,6 +461,7 @@ def _pair_targets_by_group(
 
 
 def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
+    _ensure_manifest_initialized(cfg)
     _log("build-pairs: loading circuits and preparing split-local ranking/equivalence generation")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if "split" not in circuits.columns or (circuits["split"] == "").all():
@@ -643,6 +674,7 @@ def _pairwise_rank_agreement(
 
 
 def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
+    _ensure_manifest_initialized(cfg)
     _log("gold-audit: starting ranking-only stability audit")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if circuits.empty:
@@ -868,7 +900,22 @@ def _fit_baseline_family(
     }
 
 
+def _skipped_baseline_family(feature_cols: list[str], reason: str) -> dict[str, Any]:
+    return {
+        "train_pairs": 0,
+        "test_pairs": 0,
+        "accuracy": float("nan"),
+        "auroc": float("nan"),
+        "wilson_lower_bound": float("nan"),
+        "beats_chance_by_wilson": False,
+        "feature_columns": feature_cols,
+        "status": "skipped",
+        "reason": reason,
+    }
+
+
 def run_baseline(cfg: V0Config) -> dict[str, Any]:
+    _ensure_manifest_initialized(cfg)
     _log("baseline: fitting ranking baselines from accepted ranking pairs")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     pairs = read_parquet(cfg.ranking_pairs_path)
@@ -984,32 +1031,42 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
     train = merged[merged["split"] == "train"]
     test = merged[merged["split"] == "test"]
 
+    metrics = {"generated_at": _utc_now()}
     if train.empty or test.empty:
-        raise RuntimeError("Insufficient train/test accepted pairs for baseline")
-    if train["label"].nunique() < 2:
-        raise RuntimeError(
-            "Training labels contain a single class; cannot train baseline classifier"
+        reason = "insufficient train/test accepted pairs for baseline"
+        for family_name, feature_cols in feature_families.items():
+            metrics[family_name] = _skipped_baseline_family(feature_cols, reason)
+    elif train["label"].nunique() < 2:
+        reason = "training labels contain a single class"
+        for family_name, feature_cols in feature_families.items():
+            metrics[family_name] = _skipped_baseline_family(feature_cols, reason)
+    else:
+        metrics.update(
+            {
+                "size_only": _fit_baseline_family(
+                    train=train, test=test, feature_cols=feature_families["size_only"]
+                ),
+                "structure_only": _fit_baseline_family(
+                    train=train, test=test, feature_cols=feature_families["structure_only"]
+                ),
+                "all_features": _fit_baseline_family(
+                    train=train, test=test, feature_cols=feature_families["all_features"]
+                ),
+            }
         )
-
-    metrics = {
-        "generated_at": _utc_now(),
-        "size_only": _fit_baseline_family(
-            train=train, test=test, feature_cols=feature_families["size_only"]
-        ),
-        "structure_only": _fit_baseline_family(
-            train=train, test=test, feature_cols=feature_families["structure_only"]
-        ),
-        "all_features": _fit_baseline_family(
-            train=train, test=test, feature_cols=feature_families["all_features"]
-        ),
-    }
     metrics["diagnostics"] = {
         "delta_shortcut": float(
             metrics["all_features"]["accuracy"] - metrics["structure_only"]["accuracy"]
-        ),
+        )
+        if not np.isnan(metrics["all_features"]["accuracy"])
+        and not np.isnan(metrics["structure_only"]["accuracy"])
+        else float("nan"),
         "delta_size": float(
             metrics["all_features"]["accuracy"] - metrics["size_only"]["accuracy"]
-        ),
+        )
+        if not np.isnan(metrics["all_features"]["accuracy"])
+        and not np.isnan(metrics["size_only"]["accuracy"])
+        else float("nan"),
     }
 
     with open(cfg.baseline_metrics_path, "w", encoding="utf-8") as f:
@@ -1080,6 +1137,7 @@ def run_all(cfg: V0Config) -> None:
 
 
 def run_re_audit(cfg: V0Config) -> dict[str, Any]:
+    _ensure_manifest_initialized(cfg)
     _log("re-audit: reevaluating frozen ranking pairs without mutating pair rows")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     ranking_pairs = read_parquet(cfg.ranking_pairs_path)
