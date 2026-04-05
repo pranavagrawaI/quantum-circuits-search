@@ -4,7 +4,7 @@ import json
 import math
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -152,6 +152,42 @@ def compare_pair(
     )
 
 
+def _compare_pair_at_tier(
+    circuit_i: dict[str, Any],
+    circuit_j: dict[str, Any],
+    gate_list_i: list[dict[str, Any]],
+    gate_list_j: list[dict[str, Any]],
+    oracle: Exp2Oracle,
+    m: int,
+    confidence: float,
+    margin_floor: float,
+    bootstrap_iters: int,
+    rng: np.random.Generator,
+) -> CompareResult:
+    num_qubits = int(circuit_i["num_qubits"])
+    h_i = oracle.get_h_terms(str(circuit_i["circuit_id"]), gate_list_i, num_qubits, int(m))
+    h_j = oracle.get_h_terms(str(circuit_j["circuit_id"]), gate_list_j, num_qubits, int(m))
+    delta = h_i - h_j
+
+    margin = float(delta.mean()) if len(delta) else 0.0
+    low, high, conf_score = bootstrap_mean_ci(
+        delta, confidence=confidence, iters=bootstrap_iters, rng=rng
+    )
+    ci_excludes_zero = (high < 0.0) or (low > 0.0)
+    status = "accepted" if ci_excludes_zero and abs(margin) >= margin_floor else "uncertain"
+    seed_schedule = oracle.seed_schedule(num_qubits, int(m))
+    return CompareResult(
+        label=1 if margin > 0 else 0,
+        estimated_margin=margin,
+        confidence_score=conf_score,
+        sample_budget_used=int(m),
+        status=status,
+        ci_low=low,
+        ci_high=high,
+        seed_schedule_json=json.dumps(seed_schedule, separators=(",", ":")),
+    )
+
+
 def _clone_gate_list(gate_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -215,21 +251,29 @@ def compare_pair_with_caching(
     cfg: V0Config,
     rng: np.random.Generator,
 ) -> CompareResult:
+    last_result: CompareResult | None = None
     for m in sorted(int(x) for x in cfg.m_tiers):
         _ensure_exp2_cache_entry(circuit_i, gate_list_i, oracle, int(m))
         _ensure_exp2_cache_entry(circuit_j, gate_list_j, oracle, int(m))
-    return compare_pair(
-        circuit_i=circuit_i,
-        circuit_j=circuit_j,
-        gate_list_i=gate_list_i,
-        gate_list_j=gate_list_j,
-        oracle=oracle,
-        m_tiers=list(cfg.m_tiers),
-        confidence=cfg.confidence,
-        margin_floor=cfg.margin_floor,
-        bootstrap_iters=cfg.bootstrap_iters,
-        rng=rng,
-    )
+        result = _compare_pair_at_tier(
+            circuit_i=circuit_i,
+            circuit_j=circuit_j,
+            gate_list_i=gate_list_i,
+            gate_list_j=gate_list_j,
+            oracle=oracle,
+            m=int(m),
+            confidence=cfg.confidence,
+            margin_floor=cfg.margin_floor,
+            bootstrap_iters=cfg.bootstrap_iters,
+            rng=rng,
+        )
+        last_result = result
+        if result.status == "accepted":
+            return result
+
+    if last_result is None:
+        raise RuntimeError("No m tiers configured for pair comparison")
+    return last_result
 
 
 def adjacent_commuting_candidates(
@@ -314,6 +358,24 @@ def enumerate_wire_convex_windows(
                 if selected_positions != list(range(start, stop + 1)):
                     invalid = True
                     break
+                first_gate_idx = wire_indices[start]
+                last_gate_idx = wire_indices[stop]
+                if int(layers[first_gate_idx]) < int(layer_start):
+                    invalid = True
+                    break
+                if int(layers[last_gate_idx]) > int(layer_end):
+                    invalid = True
+                    break
+                if start > 0:
+                    predecessor_idx = wire_indices[start - 1]
+                    if int(layers[predecessor_idx]) >= int(layer_start):
+                        invalid = True
+                        break
+                if stop + 1 < len(wire_indices):
+                    successor_idx = wire_indices[stop + 1]
+                    if int(layers[successor_idx]) <= int(layer_end):
+                        invalid = True
+                        break
 
             if invalid:
                 continue
@@ -635,6 +697,7 @@ def build_group_artifacts(
     target_accepts: int,
     existing_ids: set[str],
     seen_signatures_by_qubit: dict[int, set[tuple[tuple[Any, ...], ...]]],
+    progress_hook: Callable[[str], None] | None = None,
 ) -> GroupBuildResult:
     if group_df.empty:
         return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {})
@@ -653,6 +716,10 @@ def build_group_artifacts(
         existing_ids=existing_ids,
         seen_signatures_by_qubit=seen_signatures_by_qubit,
     )
+    if progress_hook is not None:
+        progress_hook(
+            f"equivalence track produced {len(equivalence_pairs)} pairs from {len(generated_df)} anchors"
+        )
 
     ranking_rows: list[dict[str, Any]] = []
     ranking_derived_rows: list[dict[str, Any]] = []
@@ -676,6 +743,8 @@ def build_group_artifacts(
             break
 
         tier_label = _tier_label(qubit_count, layer_count)
+        accepted_before_tier = accepted
+        uncertain_before_tier = uncertain
         anchors = list(base_records)
         anchor_rng = derive_rng(
             cfg.global_seed, "ranking_anchor_order", split, num_qubits, tier_label
@@ -873,6 +942,13 @@ def build_group_artifacts(
 
         if accepted < int(target_accepts):
             tier_underfill_counts[tier_label] = int(target_accepts) - int(accepted)
+        if progress_hook is not None:
+            progress_hook(
+                f"ranking tier={tier_label} attempts={attempts} "
+                f"accepted_delta={accepted - accepted_before_tier} "
+                f"uncertain_delta={uncertain - uncertain_before_tier} "
+                f"accepted_total={accepted}/{int(target_accepts)}"
+            )
 
     return GroupBuildResult(
         updated_source_records=base_records,

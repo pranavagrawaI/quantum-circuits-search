@@ -20,6 +20,7 @@ from v0_dataset.pairs import (
     adjacent_commuting_candidates,
     apply_adjacent_commuting_swap,
     compare_pair,
+    compare_pair_with_caching,
     enumerate_wire_convex_windows,
     local_non_equivalence_screen,
 )
@@ -45,6 +46,34 @@ class FakeOracle:
 
     def seed_schedule(self, num_qubits, m):
         return list(range(m))
+
+
+class TrackingOracle:
+    def __init__(self) -> None:
+        self.estimate_calls: list[int] = []
+
+    def estimate_exp2(self, circuit_id, gate_list, num_qubits, m):
+        self.estimate_calls.append(int(m))
+
+        class Out:
+            def __init__(self, sample_budget: int) -> None:
+                self.estimate = float(sample_budget) / 1000.0
+                self.stderr = 0.0
+                self.sample_count = int(sample_budget)
+
+        return Out(int(m))
+
+    def get_h_terms(self, circuit_id, gate_list, num_qubits, m):
+        if int(m) <= 20:
+            if circuit_id == "A":
+                return np.array([0.001] * (int(m) // 2), dtype=float)
+            return np.array([0.0] * (int(m) // 2), dtype=float)
+        if circuit_id == "A":
+            return np.array([0.02] * (int(m) // 2), dtype=float)
+        return np.array([0.0] * (int(m) // 2), dtype=float)
+
+    def seed_schedule(self, num_qubits, m):
+        return list(range(int(m)))
 
 
 class V0DatasetTests(unittest.TestCase):
@@ -221,6 +250,37 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(diff_schedule_a, diff_schedule_b)
         self.assertEqual(passed_diff_a, passed_diff_b)
 
+    def test_compare_pair_with_caching_escalates_on_demand(self):
+        oracle = TrackingOracle()
+        cfg = V0Config(m_tiers=[20, 40, 60], bootstrap_iters=50, margin_floor=0.005)
+        circuit_a = {
+            "circuit_id": "A",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+        circuit_b = {
+            "circuit_id": "B",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+
+        result = compare_pair_with_caching(
+            circuit_i=circuit_a,
+            circuit_j=circuit_b,
+            gate_list_i=[],
+            gate_list_j=[],
+            oracle=oracle,
+            cfg=cfg,
+            rng=np.random.default_rng(123),
+        )
+
+        self.assertEqual(result.status, "accepted")
+        self.assertEqual(result.sample_budget_used, 40)
+        self.assertEqual(oracle.estimate_calls, [20, 20, 40, 40])
+        self.assertIn('"20"', circuit_a["exp2_cache_json"])
+        self.assertIn('"40"', circuit_a["exp2_cache_json"])
+        self.assertNotIn('"60"', circuit_a["exp2_cache_json"])
+
     def test_pipeline_writes_split_artifacts_and_provenance(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = self._pipeline_cfg(td)
@@ -281,6 +341,27 @@ class V0DatasetTests(unittest.TestCase):
             self.assertIn("accepted_counts_by_group", build_pairs_stage)
             self.assertIn("tier_accept_counts_by_group", build_pairs_stage)
             self.assertIn("seed_derivation", manifest)
+
+    def test_split_rerun_preserves_parent_split_for_derived_circuits(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._pipeline_cfg(td)
+
+            run_generate_circuits(cfg)
+            run_estimate_exp2(cfg)
+            run_split(cfg)
+            run_build_pairs(cfg)
+            circuits_before = read_parquet(cfg.circuits_path)
+            split_before = dict(zip(circuits_before["circuit_id"], circuits_before["split"]))
+
+            run_split(cfg)
+            circuits_after = read_parquet(cfg.circuits_path)
+
+            derived_after = circuits_after[circuits_after["origin_type"] != "generated"]
+            self.assertFalse(derived_after.empty)
+            for _, row in derived_after.iterrows():
+                parent_id = row["parent_circuit_id"]
+                self.assertEqual(row["split"], split_before[parent_id])
+                self.assertEqual(row["split"], split_before[row["circuit_id"]])
 
     def test_ranking_only_audits_and_re_audit_report(self):
         with tempfile.TemporaryDirectory() as td:

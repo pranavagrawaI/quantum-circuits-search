@@ -30,6 +30,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _log(message: str) -> None:
+    print(f"[v0_dataset] {message}", flush=True)
+
+
 def initialize_manifest(cfg: V0Config) -> None:
     ensure_dir(cfg.artifact_dir)
     payload = {
@@ -73,7 +77,10 @@ def _ensure_circuit_defaults(circuits: pd.DataFrame) -> pd.DataFrame:
 
 
 def _estimate_exp2_for_indices(
-    circuits: pd.DataFrame, cfg: V0Config, indices: list[int] | None = None
+    circuits: pd.DataFrame,
+    cfg: V0Config,
+    indices: list[int] | None = None,
+    progress_label: str = "estimate-exp2",
 ) -> pd.DataFrame:
     circuits = circuits.copy()
     max_m = max(cfg.m_tiers)
@@ -96,7 +103,8 @@ def _estimate_exp2_for_indices(
     else:
         target_indices = [int(idx) for idx in indices]
 
-    for idx in target_indices:
+    total_targets = len(target_indices)
+    for position, idx in enumerate(target_indices, start=1):
         row = circuits.loc[idx]
         gate_list = parse_gate_list(row["gate_list_json"])
         circuit_id = str(row["circuit_id"])
@@ -123,6 +131,15 @@ def _estimate_exp2_for_indices(
         circuits.at[idx, "exp2_cache_json"] = json.dumps(
             cache, sort_keys=True, separators=(",", ":")
         )
+        if (
+            position == 1
+            or position == total_targets
+            or position % 25 == 0
+        ):
+            _log(
+                f"{progress_label}: processed {position}/{total_targets} circuits "
+                f"(latest={circuit_id}, q={num_qubits})"
+            )
 
     circuits["exp2_primary"] = circuits[f"exp2_m{max_m}"]
     return circuits
@@ -187,6 +204,10 @@ def _cached_exp2_estimate(row: pd.Series | dict[str, Any], m: int) -> float | No
 
 
 def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
+    _log(
+        f"generate-circuits: artifact_root={cfg.artifact_root} qubits={cfg.active_qubits} "
+        f"circuits_per_qubit={cfg.circuits_per_qubit}"
+    )
     ensure_dir(cfg.artifact_dir)
 
     rows: list[dict[str, Any]] = []
@@ -222,12 +243,14 @@ def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
             }
         },
     )
+    _log(f"generate-circuits: wrote {len(circuits)} circuits to {cfg.circuits_path}")
     return circuits
 
 
 def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
+    _log(f"estimate-exp2: loading circuits from {cfg.circuits_path}")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
-    circuits = _estimate_exp2_for_indices(circuits, cfg=cfg)
+    circuits = _estimate_exp2_for_indices(circuits, cfg=cfg, progress_label="estimate-exp2")
     max_m = max(cfg.m_tiers)
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("estimate"),
@@ -254,6 +277,7 @@ def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
             }
         },
     )
+    _log(f"estimate-exp2: cached tiers {cfg.m_tiers} for {len(circuits)} circuits")
     return circuits
 
 
@@ -285,16 +309,47 @@ def _stratified_split_indices(
 
 
 def run_split(cfg: V0Config) -> pd.DataFrame:
-    circuits = read_parquet(cfg.circuits_path)
-    circuits["split"] = ""
+    _log(f"split: assigning train/val/test for circuits in {cfg.circuits_path}")
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
+    generated_mask = circuits["origin_type"] == "generated"
+    circuits.loc[generated_mask, "split"] = ""
 
-    for qubit, sub in circuits.groupby("num_qubits"):
+    for qubit, sub in circuits[generated_mask].groupby("num_qubits"):
         split_idx = _stratified_split_indices(
             sub, cfg=cfg, seed=cfg.stage_seed("split") + int(qubit) * 211
         )
         circuits.loc[split_idx["train"], "split"] = "train"
         circuits.loc[split_idx["val"], "split"] = "val"
         circuits.loc[split_idx["test"], "split"] = "test"
+
+    parent_split = {
+        str(row["circuit_id"]): str(row["split"])
+        for row in circuits[generated_mask][["circuit_id", "split"]].to_dict("records")
+    }
+    unresolved = circuits[~generated_mask].index.tolist()
+    while unresolved:
+        pending_next: list[int] = []
+        progressed = False
+        for idx in unresolved:
+            parent_id = circuits.at[idx, "parent_circuit_id"]
+            if pd.isna(parent_id) or parent_id is None:
+                raise RuntimeError(
+                    f"Derived circuit {circuits.at[idx, 'circuit_id']} is missing parent_circuit_id"
+                )
+            parent_split_value = parent_split.get(str(parent_id))
+            if parent_split_value is None:
+                pending_next.append(int(idx))
+                continue
+            circuits.at[idx, "split"] = str(parent_split_value)
+            parent_split[str(circuits.at[idx, "circuit_id"])] = str(parent_split_value)
+            progressed = True
+        if not pending_next:
+            break
+        if not progressed:
+            raise RuntimeError(
+                "Split assignment for derived circuits could not resolve parent lineage"
+            )
+        unresolved = pending_next
 
     if (circuits["split"] == "").any():
         raise RuntimeError("Split assignment failed for some circuits")
@@ -320,6 +375,7 @@ def run_split(cfg: V0Config) -> pd.DataFrame:
             }
         },
     )
+    _log(f"split: completed with counts {split_counts}")
     return circuits
 
 
@@ -375,6 +431,7 @@ def _pair_targets_by_group(
 
 
 def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
+    _log("build-pairs: loading circuits and preparing split-local ranking/equivalence generation")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if "split" not in circuits.columns or (circuits["split"] == "").all():
         raise RuntimeError(
@@ -402,6 +459,7 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     per_group_tier_accepts: dict[str, dict[str, int]] = {}
 
     for (split, qubit), target in sorted(targets.items()):
+        _log(f"build-pairs: group={split}_q{int(qubit)} target_ranking_pairs={int(target)}")
         group_df = generated_only[
             (generated_only["split"] == split) & (generated_only["num_qubits"] == qubit)
         ].copy()
@@ -412,6 +470,9 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
             target_accepts=int(target),
             existing_ids=existing_ids,
             seen_signatures_by_qubit=seen_signatures,
+            progress_hook=lambda message, split=split, qubit=qubit: _log(
+                f"build-pairs: {split}_q{int(qubit)}: {message}"
+            ),
         )
         ranking_pair_rows.extend(result.ranking_rows)
         equivalence_pair_rows.extend(result.equivalence_rows)
@@ -436,6 +497,10 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
             for idx in circuits[mask].index:
                 cid = str(circuits.at[idx, "circuit_id"])
                 circuits.at[idx, "exp2_cache_json"] = updates[cid]
+        _log(
+            f"build-pairs: group={group_key} accepted={result.ranking_accepted} "
+            f"uncertain={result.ranking_uncertain} equivalence={len(result.equivalence_rows)}"
+        )
 
     if derived_rows:
         circuits = pd.concat([circuits, pd.DataFrame(derived_rows)], ignore_index=True)
@@ -530,6 +595,10 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
             }
         },
     )
+    _log(
+        f"build-pairs: wrote {len(ranking_pairs)} ranking pairs and "
+        f"{len(equivalence_pairs)} equivalence pairs"
+    )
     return ranking_pairs
 
 
@@ -574,6 +643,7 @@ def _pairwise_rank_agreement(
 
 
 def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
+    _log("gold-audit: starting ranking-only stability audit")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if circuits.empty:
         raise RuntimeError("circuits.parquet is empty")
@@ -590,7 +660,7 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
     circuit_index_by_id = {
         str(circuits.at[idx, "circuit_id"]): int(idx) for idx in circuits.index
     }
-    for _, gold_row in gold.iterrows():
+    for position, (_, gold_row) in enumerate(gold.iterrows(), start=1):
         circuit_idx = circuit_index_by_id[str(gold_row["circuit_id"])]
         circuits = _ensure_exp2_estimate_for_index(
             circuits, cfg, int(circuit_idx), max_tier, oracle
@@ -633,6 +703,8 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                 "exp1_optional": exp1_value,
             }
         )
+        if position == 1 or position == len(gold) or position % 10 == 0:
+            _log(f"gold-audit: processed {position}/{len(gold)} gold circuits")
 
     gold_df = pd.DataFrame(rows)
     write_parquet(gold_df, cfg.gold_path)
@@ -751,6 +823,7 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
             }
         },
     )
+    _log(f"gold-audit: wrote audit report to {cfg.audit_report_path}")
     return gold_df
 
 
@@ -796,6 +869,7 @@ def _fit_baseline_family(
 
 
 def run_baseline(cfg: V0Config) -> dict[str, Any]:
+    _log("baseline: fitting ranking baselines from accepted ranking pairs")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     pairs = read_parquet(cfg.ranking_pairs_path)
 
@@ -989,10 +1063,12 @@ def run_baseline(cfg: V0Config) -> dict[str, Any]:
             }
         },
     )
+    _log(f"baseline: wrote metrics to {cfg.baseline_metrics_path}")
     return metrics
 
 
 def run_all(cfg: V0Config) -> None:
+    _log(f"run-all: starting pipeline in {cfg.artifact_root}")
     initialize_manifest(cfg)
     run_generate_circuits(cfg)
     run_estimate_exp2(cfg)
@@ -1000,9 +1076,11 @@ def run_all(cfg: V0Config) -> None:
     run_build_pairs(cfg)
     run_gold_audit(cfg)
     run_baseline(cfg)
+    _log("run-all: completed")
 
 
 def run_re_audit(cfg: V0Config) -> dict[str, Any]:
+    _log("re-audit: reevaluating frozen ranking pairs without mutating pair rows")
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     ranking_pairs = read_parquet(cfg.ranking_pairs_path)
     if ranking_pairs.empty:
@@ -1029,7 +1107,7 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         "",
     ]
 
-    for row in ranking_pairs.to_dict("records"):
+    for position, row in enumerate(ranking_pairs.to_dict("records"), start=1):
         rec_i = by_id[str(row["circuit_i_id"])]
         rec_j = by_id[str(row["circuit_j_id"])]
         gate_list_i = parse_gate_list(rec_i["gate_list_json"])
@@ -1057,6 +1135,12 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
                 resolved_from_uncertain += 1
         if int(row["label"]) != int(result.label):
             changed_label += 1
+        if (
+            position == 1
+            or position == len(ranking_pairs)
+            or position % 50 == 0
+        ):
+            _log(f"re-audit: processed {position}/{len(ranking_pairs)} ranking pairs")
 
     report_lines.extend(
         [
@@ -1080,6 +1164,7 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         "report_path": str(cfg.re_audit_report_path),
     }
     update_manifest(cfg.manifest_path, {"stages": {"re-audit": payload}})
+    _log(f"re-audit: wrote report to {cfg.re_audit_report_path}")
     return payload
 
 
@@ -1177,6 +1262,125 @@ def validate_schema(
         raise RuntimeError(
             f"equivalence_pairs.parquet missing required columns: {missing_e}"
         )
+
+    allowed_splits = {"train", "val", "test"}
+    if circuits["circuit_id"].astype(str).duplicated().any():
+        raise RuntimeError("circuits.parquet contains duplicate circuit_id values")
+    if not set(circuits["split"].astype(str).unique()).issubset(allowed_splits):
+        raise RuntimeError("circuits.parquet contains invalid split values")
+
+    by_id = {
+        str(row["circuit_id"]): row
+        for row in circuits[
+            [
+                "circuit_id",
+                "split",
+                "num_qubits",
+                "origin_type",
+                "parent_circuit_id",
+                "derivation_track",
+            ]
+        ].to_dict("records")
+    }
+
+    for row in circuits[circuits["origin_type"] != "generated"].to_dict("records"):
+        parent_id = row.get("parent_circuit_id")
+        if parent_id is None or pd.isna(parent_id) or str(parent_id) not in by_id:
+            raise RuntimeError(
+                f"Derived circuit {row['circuit_id']} has missing or unknown parent"
+            )
+        parent = by_id[str(parent_id)]
+        if str(row["split"]) != str(parent["split"]):
+            raise RuntimeError(
+                f"Derived circuit {row['circuit_id']} split does not match parent"
+            )
+        if int(row["num_qubits"]) != int(parent["num_qubits"]):
+            raise RuntimeError(
+                f"Derived circuit {row['circuit_id']} num_qubits does not match parent"
+            )
+
+    ranking_forbidden_equivalence_cols = {
+        "label",
+        "estimated_margin",
+        "confidence_score",
+        "sample_budget_used",
+        "status",
+        "ci_low",
+        "ci_high",
+        "exp2_seed_schedule_json",
+        "tier_used",
+        "screen_probe_distances_json",
+        "screen_seed_schedule_json",
+    }
+    unexpected_equivalence_cols = sorted(
+        ranking_forbidden_equivalence_cols & set(equivalence_pairs.columns)
+    )
+    if unexpected_equivalence_cols:
+        raise RuntimeError(
+            "equivalence_pairs.parquet contains ranking-only columns: "
+            f"{unexpected_equivalence_cols}"
+        )
+
+    if ranking_pairs["pair_id"].astype(str).duplicated().any():
+        raise RuntimeError("ranking_pairs.parquet contains duplicate pair_id values")
+    if equivalence_pairs["pair_id"].astype(str).duplicated().any():
+        raise RuntimeError("equivalence_pairs.parquet contains duplicate pair_id values")
+
+    allowed_status = {"accepted", "uncertain"}
+    if not set(ranking_pairs["status"].astype(str).unique()).issubset(allowed_status):
+        raise RuntimeError("ranking_pairs.parquet contains invalid status values")
+
+    for row in ranking_pairs.to_dict("records"):
+        if str(row["circuit_i_id"]) not in by_id or str(row["circuit_j_id"]) not in by_id:
+            raise RuntimeError(f"Ranking pair {row['pair_id']} references unknown circuit")
+        rec_i = by_id[str(row["circuit_i_id"])]
+        rec_j = by_id[str(row["circuit_j_id"])]
+        if str(row["split"]) != str(rec_i["split"]) or str(row["split"]) != str(rec_j["split"]):
+            raise RuntimeError(f"Ranking pair {row['pair_id']} crosses splits")
+        if int(row["num_qubits"]) != int(rec_i["num_qubits"]) or int(row["num_qubits"]) != int(rec_j["num_qubits"]):
+            raise RuntimeError(f"Ranking pair {row['pair_id']} crosses num_qubits buckets")
+        if str(rec_j["origin_type"]) != "mutation" or str(rec_j["derivation_track"]) != "ranking":
+            raise RuntimeError(
+                f"Ranking pair {row['pair_id']} does not point at a ranking-derived child"
+            )
+        if str(row["parent_circuit_id"]) != str(rec_j["parent_circuit_id"]):
+            raise RuntimeError(
+                f"Ranking pair {row['pair_id']} parent_circuit_id does not match child lineage"
+            )
+        for field in [
+            "window_qubits_json",
+            "window_gate_indices_json",
+            "screen_probe_distances_json",
+            "screen_seed_schedule_json",
+            "exp2_seed_schedule_json",
+        ]:
+            value = row.get(field)
+            if value is None or (isinstance(value, float) and np.isnan(value)):
+                raise RuntimeError(f"Ranking pair {row['pair_id']} is missing {field}")
+            json.loads(str(value))
+
+    for row in equivalence_pairs.to_dict("records"):
+        if str(row["circuit_i_id"]) not in by_id or str(row["circuit_j_id"]) not in by_id:
+            raise RuntimeError(
+                f"Equivalence pair {row['pair_id']} references unknown circuit"
+            )
+        rec_i = by_id[str(row["circuit_i_id"])]
+        rec_j = by_id[str(row["circuit_j_id"])]
+        if str(row["split"]) != str(rec_i["split"]) or str(row["split"]) != str(rec_j["split"]):
+            raise RuntimeError(f"Equivalence pair {row['pair_id']} crosses splits")
+        if int(row["num_qubits"]) != int(rec_i["num_qubits"]) or int(row["num_qubits"]) != int(rec_j["num_qubits"]):
+            raise RuntimeError(
+                f"Equivalence pair {row['pair_id']} crosses num_qubits buckets"
+            )
+        if str(rec_j["origin_type"]) != "mutation" or str(rec_j["derivation_track"]) != "equivalence":
+            raise RuntimeError(
+                f"Equivalence pair {row['pair_id']} does not point at an equivalence-derived child"
+            )
+        if str(row["parent_circuit_id"]) != str(rec_j["parent_circuit_id"]):
+            raise RuntimeError(
+                f"Equivalence pair {row['pair_id']} parent_circuit_id does not match child lineage"
+            )
+        json.loads(str(row["window_gate_indices_json"]))
 
 
 def load_both(cfg: V0Config) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
