@@ -25,22 +25,14 @@ class V0Config:
     gaussian_kernel_sigma: float = 0.01
 
     target_accepted_pairs_total: int = 8000
-    pair_mode: str = "legacy_mix"
-    near_pair_ratio: float = 0.60
-    random_pair_ratio: float = 0.30
-    anchor_pair_ratio: float = 0.10
-    anchor_fraction: float = 0.10
     max_pair_attempt_factor: int = 5
-    matched_gate_tolerance: int = 0
-    matched_two_qubit_tolerance: int = 0
-    matched_depth_tolerance: int = 1
-    matched_exact_budget_ratio: float = 0.50
-    matched_mutation_ratio: float = 0.30
-    matched_random_ratio: float = 0.20
-    mutation_attempts_per_anchor: int = 8
-    enable_experimental_cz_shift: bool = False
-    allow_mutation_of_mutation: bool = False
-    hard_near_budget_depth_only: bool = True
+    window_tiers: list[tuple[int, int]] = field(
+        default_factory=lambda: [(2, 2), (3, 2), (3, 3)]
+    )
+    window_gate_fraction_cap: float = 0.20
+    window_cz_fraction_cap: float = 0.25
+    screen_probe_count: int = 3
+    screen_equiv_epsilon: float = 1e-8
 
     train_ratio: float = 0.70
     val_ratio: float = 0.15
@@ -65,8 +57,16 @@ class V0Config:
         return self.artifact_dir / "circuits.parquet"
 
     @property
+    def ranking_pairs_path(self) -> Path:
+        return self.artifact_dir / "ranking_pairs.parquet"
+
+    @property
+    def equivalence_pairs_path(self) -> Path:
+        return self.artifact_dir / "equivalence_pairs.parquet"
+
+    @property
     def pairs_path(self) -> Path:
-        return self.artifact_dir / "pairs.parquet"
+        return self.ranking_pairs_path
 
     @property
     def gold_path(self) -> Path:
@@ -75,6 +75,10 @@ class V0Config:
     @property
     def audit_report_path(self) -> Path:
         return self.artifact_dir / "audit_report.md"
+
+    @property
+    def re_audit_report_path(self) -> Path:
+        return self.artifact_dir / "re_audit_report.md"
 
     @property
     def manifest_path(self) -> Path:

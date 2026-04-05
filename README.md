@@ -32,7 +32,7 @@ python TransformerExpressibility_3.py
 ### V0 Pairwise Exp2 Dataset Pipeline
 
 A new isolated pipeline is available at `scripts/build_v0_dataset.py`.
-It writes artifacts to `artifacts/v0_exp2_ranking/` by default and does not modify legacy `GeneratedCircuits/` outputs.
+It writes artifacts to `artifacts/v0_exp2_ranking/` by default and does not modify legacy `GeneratedCircuits/` outputs. The V0.1 pipeline emits `circuits.parquet`, `ranking_pairs.parquet`, and `equivalence_pairs.parquet`.
 
 ```bash
 # End-to-end build (generate -> estimate -> split -> pairs -> gold-audit -> baseline)
@@ -45,6 +45,7 @@ python scripts/build_v0_dataset.py split
 python scripts/build_v0_dataset.py build-pairs
 python scripts/build_v0_dataset.py gold-audit
 python scripts/build_v0_dataset.py baseline
+python scripts/build_v0_dataset.py re-audit
 python scripts/build_v0_dataset.py validate
 ```
 
@@ -53,5 +54,5 @@ Optional overrides:
 ```bash
 python scripts/build_v0_dataset.py run-all --artifact-root artifacts/v0_custom --global-seed 12345
 python scripts/build_v0_dataset.py run-all --include-qubit-8
-python scripts/build_v0_dataset.py run-all --pair-mode matched_budget --artifact-root artifacts/v0.1_hard
+python scripts/build_v0_dataset.py run-all --artifact-root artifacts/v0.1_hard
 ```

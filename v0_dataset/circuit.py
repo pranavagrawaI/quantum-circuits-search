@@ -52,6 +52,20 @@ def compute_depth_and_counts(
     )
 
 
+def assign_gate_layers(gate_list: list[dict[str, Any]], num_qubits: int) -> list[int]:
+    wire_depth = [0] * num_qubits
+    layers: list[int] = []
+
+    for gate in gate_list:
+        qubits = [int(q) for q in gate["act_on"]]
+        layer = max(wire_depth[q] for q in qubits) + 1
+        layers.append(int(layer))
+        for q in qubits:
+            wire_depth[q] = int(layer)
+
+    return layers
+
+
 def validate_circuit(gate_list: list[dict[str, Any]], num_qubits: int) -> None:
     if not gate_list:
         raise ValueError("Circuit cannot be empty")
@@ -310,6 +324,12 @@ def build_circuit_row(
     parent_circuit_id: str | None = None,
     mutation_op: str | None = None,
     lineage_depth: int = 0,
+    derivation_track: str | None = None,
+    window_qubits_json: str | None = None,
+    window_layer_start: int | None = None,
+    window_layer_end: int | None = None,
+    window_gate_indices_json: str | None = None,
+    exp2_cache_json: str | None = None,
 ) -> dict[str, Any]:
     validate_circuit(gate_list, num_qubits)
     metadata = compute_depth_and_counts(gate_list, num_qubits)
@@ -337,6 +357,14 @@ def build_circuit_row(
         "parent_circuit_id": parent_circuit_id,
         "mutation_op": mutation_op,
         "lineage_depth": int(lineage_depth),
+        "derivation_track": derivation_track,
+        "window_qubits_json": window_qubits_json,
+        "window_layer_start": window_layer_start,
+        "window_layer_end": window_layer_end,
+        "window_gate_indices_json": window_gate_indices_json,
+        "exp2_cache_json": exp2_cache_json
+        if exp2_cache_json is not None
+        else json.dumps({}, separators=(",", ":")),
         **dag_stats,
     }
 

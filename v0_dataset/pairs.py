@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Any
@@ -9,14 +10,21 @@ import numpy as np
 import pandas as pd
 
 from v0_dataset.circuit import (
+    assign_gate_layers,
     build_circuit_row,
     circuit_signature,
-    enabled_mutation_operator_map,
+    gate_qubits,
+    nearest_neighbor_edges,
     parse_gate_list,
     validate_circuit,
 )
 from v0_dataset.config import V0Config
 from v0_dataset.exp2 import Exp2Oracle
+from v0_dataset.seeding import derive_rng, derive_seed
+
+
+MAX_EQUIVALENCE_ATTEMPTS_PER_ANCHOR = 4
+MAX_RESYNTHESIS_ATTEMPTS_PER_WINDOW = 8
 
 
 @dataclass
@@ -32,22 +40,24 @@ class CompareResult:
 
 
 @dataclass(frozen=True)
-class CandidatePair:
-    circuit_i_id: str
-    circuit_j_id: str
-    pair_source: str
-    budget_bucket: str
-    anchor_circuit_id: str | None = None
-    mutation_op: str | None = None
+class WindowSpec:
+    qubits: tuple[int, ...]
+    layer_start: int
+    layer_end: int
+    gate_indices: tuple[int, ...]
 
 
 @dataclass
-class GroupPairBuildResult:
-    rows: list[dict[str, Any]]
-    target_source_counts: dict[str, int]
-    accepted_source_counts: dict[str, int]
-    underfill_source_counts: dict[str, int]
-    total_underfill: int
+class GroupBuildResult:
+    updated_source_records: list[dict[str, Any]]
+    derived_rows: list[dict[str, Any]]
+    ranking_rows: list[dict[str, Any]]
+    equivalence_rows: list[dict[str, Any]]
+    ranking_target: int
+    ranking_accepted: int
+    ranking_uncertain: int
+    tier_accept_counts: dict[str, int]
+    tier_underfill_counts: dict[str, int]
 
 
 def bootstrap_mean_ci(
@@ -142,502 +152,736 @@ def compare_pair(
     )
 
 
-def _candidate_goal(target_accepts: int, cfg: V0Config) -> int:
-    return max(target_accepts, target_accepts * cfg.max_pair_attempt_factor)
+def _clone_gate_list(gate_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": str(gate["name"]),
+            "act_on": [int(q) for q in gate["act_on"]],
+            "parametric": bool(gate.get("parametric", gate["name"] == "U3")),
+        }
+        for gate in gate_list
+    ]
 
 
-def matched_source_targets(target_accepts: int, cfg: V0Config) -> dict[str, int]:
-    exact_target = int(round(target_accepts * cfg.matched_exact_budget_ratio))
-    mutation_target = int(round(target_accepts * cfg.matched_mutation_ratio))
-    random_target = max(0, int(target_accepts) - exact_target - mutation_target)
-    return {
-        "exact_budget": exact_target,
-        "mutation": mutation_target,
-        "random": random_target,
-    }
+def _tier_label(qubit_count: int, layer_count: int) -> str:
+    return f"k{int(qubit_count)}_l{int(layer_count)}"
 
 
-def _pair_key(a: str, b: str) -> tuple[str, str]:
-    return (a, b) if a < b else (b, a)
+def _parse_exp2_cache(record: dict[str, Any]) -> dict[str, Any]:
+    raw = record.get("exp2_cache_json")
+    if not raw or (isinstance(raw, float) and np.isnan(raw)):
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    return json.loads(str(raw))
 
 
-def _budget_bucket(
-    rec_a: dict[str, Any], rec_b: dict[str, Any], cfg: V0Config
-) -> str | None:
-    gate_delta = abs(int(rec_a["gate_count"]) - int(rec_b["gate_count"]))
-    two_q_delta = abs(int(rec_a["two_qubit_count"]) - int(rec_b["two_qubit_count"]))
-    depth_delta = abs(int(rec_a["depth"]) - int(rec_b["depth"]))
-
-    if gate_delta > int(cfg.matched_gate_tolerance):
-        return None
-    if two_q_delta > int(cfg.matched_two_qubit_tolerance):
-        return None
-
-    if depth_delta == 0:
-        return "exact_budget"
-    if cfg.hard_near_budget_depth_only and depth_delta <= int(
-        cfg.matched_depth_tolerance
-    ):
-        return "near_budget"
-    if depth_delta <= int(cfg.matched_depth_tolerance):
-        return "near_budget"
-    return None
+def _store_exp2_cache(record: dict[str, Any], cache: dict[str, Any]) -> None:
+    record["exp2_cache_json"] = json.dumps(cache, sort_keys=True, separators=(",", ":"))
 
 
-def _add_oriented_candidate(
-    out: list[CandidatePair],
-    used_undirected: set[tuple[str, str]],
-    candidate: CandidatePair,
-    rng: np.random.Generator,
-) -> bool:
-    key = _pair_key(candidate.circuit_i_id, candidate.circuit_j_id)
-    if candidate.circuit_i_id == candidate.circuit_j_id or key in used_undirected:
-        return False
+def _ensure_exp2_cache_entry(
+    record: dict[str, Any],
+    gate_list: list[dict[str, Any]],
+    oracle: Exp2Oracle,
+    m: int,
+) -> None:
+    key = str(int(m))
+    cache = _parse_exp2_cache(record)
+    if key in cache:
+        return
 
-    used_undirected.add(key)
-    if float(rng.random()) < 0.5:
-        out.append(candidate)
-    else:
-        out.append(
-            CandidatePair(
-                circuit_i_id=candidate.circuit_j_id,
-                circuit_j_id=candidate.circuit_i_id,
-                pair_source=candidate.pair_source,
-                budget_bucket=candidate.budget_bucket,
-                anchor_circuit_id=candidate.anchor_circuit_id,
-                mutation_op=candidate.mutation_op,
-            )
-        )
-    return True
-
-
-def _build_candidate_pairs_legacy(
-    group_df: pd.DataFrame, target_accepts: int, cfg: V0Config, seed: int
-) -> list[CandidatePair]:
-    rng = np.random.default_rng(seed)
-    circuits = (
-        group_df[["circuit_id", "gate_count", "depth"]].copy().reset_index(drop=True)
+    out = oracle.estimate_exp2(
+        circuit_id=str(record["circuit_id"]),
+        gate_list=gate_list,
+        num_qubits=int(record["num_qubits"]),
+        m=int(m),
     )
-    ids = circuits["circuit_id"].tolist()
+    cache[key] = {
+        "estimate": float(out.estimate),
+        "stderr": float(out.stderr),
+        "sample_count": int(out.sample_count),
+        "seed_schedule": oracle.seed_schedule(int(record["num_qubits"]), int(m)),
+    }
+    _store_exp2_cache(record, cache)
 
-    if len(ids) < 2:
+
+def compare_pair_with_caching(
+    circuit_i: dict[str, Any],
+    circuit_j: dict[str, Any],
+    gate_list_i: list[dict[str, Any]],
+    gate_list_j: list[dict[str, Any]],
+    oracle: Exp2Oracle,
+    cfg: V0Config,
+    rng: np.random.Generator,
+) -> CompareResult:
+    for m in sorted(int(x) for x in cfg.m_tiers):
+        _ensure_exp2_cache_entry(circuit_i, gate_list_i, oracle, int(m))
+        _ensure_exp2_cache_entry(circuit_j, gate_list_j, oracle, int(m))
+    return compare_pair(
+        circuit_i=circuit_i,
+        circuit_j=circuit_j,
+        gate_list_i=gate_list_i,
+        gate_list_j=gate_list_j,
+        oracle=oracle,
+        m_tiers=list(cfg.m_tiers),
+        confidence=cfg.confidence,
+        margin_floor=cfg.margin_floor,
+        bootstrap_iters=cfg.bootstrap_iters,
+        rng=rng,
+    )
+
+
+def adjacent_commuting_candidates(
+    gate_list: list[dict[str, Any]],
+) -> list[tuple[int, int, str]]:
+    candidates: list[tuple[int, int, str]] = []
+    for idx in range(len(gate_list) - 1):
+        left = gate_list[idx]
+        right = gate_list[idx + 1]
+        if gate_qubits(left).isdisjoint(gate_qubits(right)):
+            candidates.append((idx, idx + 1, "disjoint_support"))
+            continue
+        if left["name"] == "CZ" and right["name"] == "CZ":
+            candidates.append((idx, idx + 1, "cz_cz_commuting"))
+    return candidates
+
+
+def apply_adjacent_commuting_swap(
+    gate_list: list[dict[str, Any]], left_idx: int, right_idx: int
+) -> list[dict[str, Any]]:
+    mutated = _clone_gate_list(gate_list)
+    mutated[left_idx], mutated[right_idx] = mutated[right_idx], mutated[left_idx]
+    return mutated
+
+
+def enumerate_wire_convex_windows(
+    gate_list: list[dict[str, Any]],
+    num_qubits: int,
+    window_qubits: int,
+    window_layers: int,
+    gate_fraction_cap: float,
+    cz_fraction_cap: float,
+) -> list[WindowSpec]:
+    if not gate_list:
         return []
 
-    all_pairs = [(a, b) for a, b in combinations(ids, 2)]
-    metadata = circuits.set_index("circuit_id")
+    layers = assign_gate_layers(gate_list, num_qubits)
+    max_layer = max(layers)
+    total_gate_count = len(gate_list)
+    total_cz_count = sum(1 for gate in gate_list if gate["name"] == "CZ")
+    seen: set[tuple[tuple[int, ...], int, int, tuple[int, ...]]] = set()
+    windows: list[WindowSpec] = []
 
-    near_pool = []
-    for a, b in all_pairs:
-        if (
-            abs(int(metadata.at[a, "gate_count"]) - int(metadata.at[b, "gate_count"]))
-            <= 4
-            and abs(int(metadata.at[a, "depth"]) - int(metadata.at[b, "depth"])) <= 3
-        ):
-            near_pool.append((a, b))
+    per_qubit_gate_indices: dict[int, list[int]] = {q: [] for q in range(num_qubits)}
+    for idx, gate in enumerate(gate_list):
+        for q in gate_qubits(gate):
+            per_qubit_gate_indices[int(q)].append(idx)
 
-    gate_bins = ((circuits["gate_count"] - circuits["gate_count"].min()) // 4).astype(
-        int
-    )
-    depth_bins = (circuits["depth"] // 3).astype(int)
-    circuits["anchor_bin"] = list(zip(gate_bins.tolist(), depth_bins.tolist()))
+    for qubits in combinations(range(num_qubits), int(window_qubits)):
+        qubit_set = set(int(q) for q in qubits)
+        for layer_start in range(1, max_layer - int(window_layers) + 2):
+            layer_end = layer_start + int(window_layers) - 1
+            gate_indices: list[int] = []
+            invalid = False
 
-    anchor_target = max(1, int(round(cfg.anchor_fraction * len(circuits))))
-    anchors = []
-    for _, grp in circuits.groupby("anchor_bin"):
-        pick = grp.iloc[int(rng.integers(0, len(grp)))]
-        anchors.append(str(pick["circuit_id"]))
-        if len(anchors) >= anchor_target:
-            break
+            for idx, gate in enumerate(gate_list):
+                if not (layer_start <= layers[idx] <= layer_end):
+                    continue
+                touched = gate_qubits(gate)
+                if touched & qubit_set:
+                    if not touched.issubset(qubit_set):
+                        invalid = True
+                        break
+                    gate_indices.append(idx)
 
-    if len(anchors) < anchor_target:
-        remaining = [cid for cid in ids if cid not in set(anchors)]
-        rng.shuffle(remaining)
-        anchors.extend(remaining[: max(0, anchor_target - len(anchors))])
+            if invalid or not gate_indices:
+                continue
 
-    candidate_goal = _candidate_goal(target_accepts, cfg)
-    near_goal = int(round(candidate_goal * cfg.near_pair_ratio))
-    random_goal = int(round(candidate_goal * cfg.random_pair_ratio))
-    anchor_goal = max(0, candidate_goal - near_goal - random_goal)
+            gate_index_set = set(gate_indices)
+            for q in qubits:
+                wire_indices = per_qubit_gate_indices[int(q)]
+                selected_positions = [
+                    pos
+                    for pos, gate_idx in enumerate(wire_indices)
+                    if gate_idx in gate_index_set
+                ]
+                if not selected_positions:
+                    invalid = True
+                    break
+                start = min(selected_positions)
+                stop = max(selected_positions)
+                if selected_positions != list(range(start, stop + 1)):
+                    invalid = True
+                    break
 
-    used_undirected: set[tuple[str, str]] = set()
-    out: list[CandidatePair] = []
+            if invalid:
+                continue
 
-    if near_pool:
-        rng.shuffle(near_pool)
-        for a, b in near_pool[: min(near_goal, len(near_pool))]:
-            _add_oriented_candidate(
-                out,
-                used_undirected,
-                CandidatePair(str(a), str(b), "random", "exact_budget"),
-                rng,
+            local_gate_count = len(gate_indices)
+            local_cz_count = sum(
+                1 for idx in gate_indices if gate_list[idx]["name"] == "CZ"
             )
+            if float(local_gate_count) > float(total_gate_count) * float(gate_fraction_cap):
+                continue
+            if total_cz_count == 0:
+                if local_cz_count > 0:
+                    continue
+            elif float(local_cz_count) > float(total_cz_count) * float(cz_fraction_cap):
+                continue
 
-    random_pool = list(all_pairs)
-    rng.shuffle(random_pool)
-    for a, b in random_pool[: min(random_goal, len(random_pool))]:
-        _add_oriented_candidate(
-            out,
-            used_undirected,
-            CandidatePair(str(a), str(b), "random", "exact_budget"),
-            rng,
-        )
-
-    if anchors:
-        anchor_ids = list(dict.fromkeys(anchors))
-        while len(out) < candidate_goal and anchor_goal > 0:
-            a = anchor_ids[int(rng.integers(0, len(anchor_ids)))]
-            b = ids[int(rng.integers(0, len(ids)))]
-            added = _add_oriented_candidate(
-                out,
-                used_undirected,
-                CandidatePair(str(a), str(b), "random", "exact_budget"),
-                rng,
+            window = WindowSpec(
+                qubits=tuple(int(q) for q in qubits),
+                layer_start=int(layer_start),
+                layer_end=int(layer_end),
+                gate_indices=tuple(int(idx) for idx in gate_indices),
             )
-            if added:
-                anchor_goal -= 1
-            elif len(used_undirected) >= len(all_pairs):
-                break
-
-    if len(out) < candidate_goal:
-        for a, b in random_pool:
-            if len(out) >= candidate_goal:
-                break
-            _add_oriented_candidate(
-                out,
-                used_undirected,
-                CandidatePair(str(a), str(b), "random", "exact_budget"),
-                rng,
+            key = (
+                tuple(window.qubits),
+                int(window.layer_start),
+                int(window.layer_end),
+                tuple(window.gate_indices),
             )
+            if key in seen:
+                continue
+            seen.add(key)
+            windows.append(window)
 
+    return windows
+
+
+def _window_gate_list(
+    gate_list: list[dict[str, Any]], window: WindowSpec
+) -> list[dict[str, Any]]:
+    return [_clone_gate_list([gate_list[idx]])[0] for idx in window.gate_indices]
+
+
+def _local_counts(gate_list: list[dict[str, Any]]) -> tuple[int, int]:
+    u3_count = sum(1 for gate in gate_list if gate["name"] == "U3")
+    cz_count = sum(1 for gate in gate_list if gate["name"] == "CZ")
+    return u3_count, cz_count
+
+
+def _rewrite_window_gate_positions(
+    gate_list: list[dict[str, Any]],
+    window: WindowSpec,
+    new_window_gate_list: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if len(window.gate_indices) != len(new_window_gate_list):
+        raise ValueError("Window rewrite must preserve gate count")
+    mutated = _clone_gate_list(gate_list)
+    for offset, gate_idx in enumerate(window.gate_indices):
+        mutated[int(gate_idx)] = _clone_gate_list([new_window_gate_list[offset]])[0]
+    return mutated
+
+
+def _generate_local_resynthesis(
+    window: WindowSpec,
+    original_window_gate_list: list[dict[str, Any]],
+    num_qubits: int,
+    rng: np.random.Generator,
+) -> list[dict[str, Any]] | None:
+    u3_count, cz_count = _local_counts(original_window_gate_list)
+    local_qubits = list(window.qubits)
+    valid_edges = [
+        edge
+        for edge in nearest_neighbor_edges(num_qubits)
+        if edge[0] in set(local_qubits) and edge[1] in set(local_qubits)
+    ]
+    if cz_count > 0 and not valid_edges:
+        return None
+
+    gate_types = (["U3"] * u3_count) + (["CZ"] * cz_count)
+    rng.shuffle(gate_types)
+    out: list[dict[str, Any]] = []
+    for gate_name in gate_types:
+        if gate_name == "U3":
+            q = int(local_qubits[int(rng.integers(0, len(local_qubits)))])
+            out.append({"name": "U3", "act_on": [q], "parametric": True})
+        else:
+            edge = valid_edges[int(rng.integers(0, len(valid_edges)))]
+            out.append(
+                {
+                    "name": "CZ",
+                    "act_on": [int(edge[0]), int(edge[1])],
+                    "parametric": False,
+                }
+            )
     return out
 
 
-def _source_attempt_count(target: int, cfg: V0Config) -> int:
-    if target <= 0:
-        return 0
-    return max(target, target * cfg.max_pair_attempt_factor)
-
-
-def _build_candidate_pairs_matched_budget(
-    group_df: pd.DataFrame, target_accepts: int, cfg: V0Config, seed: int
-) -> tuple[list[CandidatePair], dict[str, int]]:
-    rng = np.random.default_rng(seed)
-    source_targets = matched_source_targets(target_accepts, cfg)
-
-    generated = group_df[group_df["origin_type"] == "generated"].copy()
-    mutation_rows = group_df[group_df["origin_type"] == "mutation"].copy()
-
-    by_id = {
-        str(row["circuit_id"]): row
-        for row in group_df[
-            [
-                "circuit_id",
-                "gate_count",
-                "depth",
-                "two_qubit_count",
-                "origin_type",
-                "parent_circuit_id",
-                "mutation_op",
-            ]
-        ].to_dict("records")
-    }
-    generated_ids = generated["circuit_id"].astype(str).tolist()
-
-    exact_pool: list[CandidatePair] = []
-    near_pool: list[CandidatePair] = []
-    for a, b in combinations(generated_ids, 2):
-        bucket = _budget_bucket(by_id[a], by_id[b], cfg)
-        if bucket == "exact_budget":
-            exact_pool.append(CandidatePair(a, b, "exact_budget", bucket))
-        elif bucket == "near_budget":
-            near_pool.append(CandidatePair(a, b, "exact_budget", bucket))
-
-    mutation_pool: list[CandidatePair] = []
-    for row in mutation_rows.to_dict("records"):
-        parent_id = row.get("parent_circuit_id")
-        child_id = str(row["circuit_id"])
-        if not parent_id or str(parent_id) not in by_id:
-            continue
-        parent_rec = by_id[str(parent_id)]
-        if not cfg.allow_mutation_of_mutation and parent_rec["origin_type"] != "generated":
-            continue
-        bucket = _budget_bucket(parent_rec, row, cfg)
-        if bucket is None:
-            continue
-        mutation_pool.append(
-            CandidatePair(
-                str(parent_id),
-                child_id,
-                "mutation",
-                bucket,
-                anchor_circuit_id=str(parent_id),
-                mutation_op=str(row["mutation_op"]) if pd.notna(row["mutation_op"]) else None,
-            )
-        )
-
-    rng.shuffle(exact_pool)
-    rng.shuffle(near_pool)
-    rng.shuffle(mutation_pool)
-
-    mutation_primary = mutation_pool[
-        : min(len(mutation_pool), _source_attempt_count(source_targets["mutation"], cfg))
-    ]
-    exact_primary_count = _source_attempt_count(source_targets["exact_budget"], cfg)
-    exact_primary = exact_pool[: min(len(exact_pool), exact_primary_count)]
-
-    remaining_exact = exact_pool[len(exact_primary) :]
-    random_attempt_count = _source_attempt_count(source_targets["random"], cfg)
-    random_primary_raw = remaining_exact[: min(len(remaining_exact), random_attempt_count)]
-    random_primary = [
-        CandidatePair(
-            circuit_i_id=candidate.circuit_i_id,
-            circuit_j_id=candidate.circuit_j_id,
-            pair_source="random",
-            budget_bucket=candidate.budget_bucket,
-        )
-        for candidate in random_primary_raw
-    ]
-    remaining_exact_backfill = remaining_exact[len(random_primary_raw) :]
-
-    ordered_candidates = (
-        mutation_primary
-        + exact_primary
-        + random_primary
-        + remaining_exact_backfill
-        + near_pool
+def _u3_matrix(theta: float, phi: float, lam: float) -> np.ndarray:
+    c = math.cos(theta / 2.0)
+    s = math.sin(theta / 2.0)
+    return np.array(
+        [
+            [c, -np.exp(1j * lam) * s],
+            [np.exp(1j * phi) * s, np.exp(1j * (phi + lam)) * c],
+        ],
+        dtype=np.complex128,
     )
 
-    used_undirected: set[tuple[str, str]] = set()
-    out: list[CandidatePair] = []
-    for candidate in ordered_candidates:
-        _add_oriented_candidate(out, used_undirected, candidate, rng)
 
-    return out, source_targets
-
-
-def build_candidate_pairs(
-    group_df: pd.DataFrame, target_accepts: int, cfg: V0Config, seed: int
-) -> tuple[list[CandidatePair], dict[str, int]]:
-    if cfg.pair_mode == "matched_budget":
-        return _build_candidate_pairs_matched_budget(
-            group_df=group_df, target_accepts=target_accepts, cfg=cfg, seed=seed
-        )
-    return _build_candidate_pairs_legacy(
-        group_df=group_df, target_accepts=target_accepts, cfg=cfg, seed=seed
-    ), {}
+def _apply_single_qubit(
+    state: np.ndarray, mat: np.ndarray, qubit: int, num_qubits: int
+) -> np.ndarray:
+    tensor = state.reshape([2] * num_qubits)
+    tensor = np.moveaxis(tensor, qubit, 0).reshape(2, -1)
+    tensor = mat @ tensor
+    tensor = tensor.reshape([2] + [2] * (num_qubits - 1))
+    tensor = np.moveaxis(tensor, 0, qubit)
+    return tensor.reshape(-1)
 
 
-def _next_mutation_circuit_id(parent_id: str, existing_ids: set[str]) -> str:
-    suffix = 0
-    while True:
-        candidate = f"{parent_id}_mut_{suffix:02d}"
-        if candidate not in existing_ids:
-            existing_ids.add(candidate)
-            return candidate
-        suffix += 1
+def _apply_cz(state: np.ndarray, q1: int, q2: int, num_qubits: int) -> np.ndarray:
+    idx = np.arange(2**num_qubits)
+    mask = ((idx >> q1) & 1) & ((idx >> q2) & 1)
+    out = state.copy()
+    out[mask == 1] *= -1.0
+    return out
 
 
-def generate_mutation_rows_for_group(
-    group_df: pd.DataFrame,
-    target_accepts: int,
-    cfg: V0Config,
-    seed: int,
-    seen_signatures_by_qubit: dict[int, set[tuple[tuple[Any, ...], ...]]],
-    existing_ids: set[str],
+def _remap_gate_list(
+    gate_list: list[dict[str, Any]], window_qubits: tuple[int, ...]
 ) -> list[dict[str, Any]]:
-    if target_accepts <= 0 or group_df.empty:
-        return []
+    mapping = {int(q): idx for idx, q in enumerate(window_qubits)}
+    remapped: list[dict[str, Any]] = []
+    for gate in gate_list:
+        remapped.append(
+            {
+                "name": gate["name"],
+                "act_on": [int(mapping[int(q)]) for q in gate["act_on"]],
+                "parametric": bool(gate.get("parametric", gate["name"] == "U3")),
+            }
+        )
+    return remapped
 
-    if cfg.allow_mutation_of_mutation:
-        anchors_df = group_df.copy()
-    else:
-        anchors_df = group_df[group_df["origin_type"] == "generated"].copy()
-    if anchors_df.empty:
-        return []
 
-    mutation_target = matched_source_targets(target_accepts, cfg)["mutation"]
-    mutation_goal = _source_attempt_count(mutation_target, cfg)
-    if mutation_goal <= 0:
-        return []
+def _dense_local_unitary(
+    gate_list: list[dict[str, Any]],
+    num_qubits: int,
+    params: list[tuple[float, float, float]],
+) -> np.ndarray:
+    dim = 2**num_qubits
+    unitary = np.zeros((dim, dim), dtype=np.complex128)
+    for basis_index in range(dim):
+        state = np.zeros(dim, dtype=np.complex128)
+        state[basis_index] = 1.0 + 0.0j
+        param_cursor = 0
+        for gate in gate_list:
+            if gate["name"] == "U3":
+                theta, phi, lam = params[param_cursor]
+                state = _apply_single_qubit(
+                    state,
+                    _u3_matrix(theta, phi, lam),
+                    int(gate["act_on"][0]),
+                    num_qubits,
+                )
+                param_cursor += 1
+            elif gate["name"] == "CZ":
+                state = _apply_cz(
+                    state, int(gate["act_on"][0]), int(gate["act_on"][1]), num_qubits
+                )
+            else:
+                raise ValueError(f"Unsupported gate type: {gate['name']}")
+        unitary[:, basis_index] = state
+    return unitary
 
-    rng = np.random.default_rng(seed)
-    operators = list(
-        enabled_mutation_operator_map(cfg.enable_experimental_cz_shift).items()
-    )
-    anchors = anchors_df.to_dict("records")
-    rng.shuffle(anchors)
 
-    max_attempts = max(1, len(anchors) * max(1, cfg.mutation_attempts_per_anchor))
-    num_qubits = int(anchors_df["num_qubits"].iloc[0])
+def local_non_equivalence_screen(
+    original_window_gate_list: list[dict[str, Any]],
+    new_window_gate_list: list[dict[str, Any]],
+    window_qubits: tuple[int, ...],
+    global_seed: int,
+    seed_tokens: tuple[Any, ...],
+    probe_count: int,
+    epsilon: float,
+) -> tuple[bool, list[float], list[int]]:
+    original_local = _remap_gate_list(original_window_gate_list, window_qubits)
+    new_local = _remap_gate_list(new_window_gate_list, window_qubits)
+    u3_count, _ = _local_counts(original_local)
+    if u3_count != _local_counts(new_local)[0]:
+        raise ValueError("Local non-equivalence screen requires matched U3 counts")
+
+    distances: list[float] = []
+    seed_schedule: list[int] = []
+    for probe_idx in range(int(probe_count)):
+        probe_seed = derive_seed(global_seed, "screen_probe", *seed_tokens, int(probe_idx))
+        seed_schedule.append(int(probe_seed))
+        rng = np.random.default_rng(probe_seed)
+        params = [
+            tuple(float(x) for x in rng.uniform(0.0, 2.0 * np.pi, size=3))
+            for _ in range(u3_count)
+        ]
+        u_orig = _dense_local_unitary(original_local, len(window_qubits), params)
+        u_new = _dense_local_unitary(new_local, len(window_qubits), params)
+        distance = 1.0 - (
+            float(np.abs(np.trace(np.conjugate(u_orig.T) @ u_new))) / float(2 ** len(window_qubits))
+        )
+        distances.append(float(distance))
+
+    passed = any(float(distance) >= float(epsilon) for distance in distances)
+    return passed, distances, seed_schedule
+
+
+def _build_equivalence_rows_for_group(
+    group_df: pd.DataFrame,
+    cfg: V0Config,
+    existing_ids: set[str],
+    seen_signatures_by_qubit: dict[int, set[tuple[tuple[Any, ...], ...]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if group_df.empty:
+        return [], []
+
+    num_qubits = int(group_df["num_qubits"].iloc[0])
+    split = str(group_df["split"].iloc[0])
     seen_signatures = seen_signatures_by_qubit.setdefault(num_qubits, set())
+    anchors = sorted(group_df.to_dict("records"), key=lambda row: str(row["circuit_id"]))
+    anchor_rng = derive_rng(cfg.global_seed, "equivalence_anchors", split, num_qubits)
+    anchor_rng.shuffle(anchors)
 
-    rows: list[dict[str, Any]] = []
-    attempts = 0
-    anchor_cursor = 0
+    derived_rows: list[dict[str, Any]] = []
+    pair_rows: list[dict[str, Any]] = []
 
-    while len(rows) < mutation_goal and attempts < max_attempts:
-        anchor = anchors[anchor_cursor % len(anchors)]
-        anchor_cursor += 1
-        attempts += 1
+    for anchor in anchors:
+        gate_list = parse_gate_list(anchor["gate_list_json"])
+        candidates = adjacent_commuting_candidates(gate_list)
+        if not candidates:
+            continue
 
-        anchor_gate_list = parse_gate_list(anchor["gate_list_json"])
-        rng.shuffle(operators)
+        candidate_rng = derive_rng(
+            cfg.global_seed, "equivalence_candidates", split, num_qubits, anchor["circuit_id"]
+        )
+        candidate_rng.shuffle(candidates)
+        attempts = 0
 
-        for op_name, op_fn in operators:
-            mutated_gate_list = op_fn(anchor_gate_list, rng)
-            if mutated_gate_list is None:
-                continue
-
+        for left_idx, right_idx, reason in candidates:
+            attempts += 1
+            if attempts > MAX_EQUIVALENCE_ATTEMPTS_PER_ANCHOR:
+                break
+            mutated_gate_list = apply_adjacent_commuting_swap(gate_list, left_idx, right_idx)
             mutated_signature = circuit_signature(mutated_gate_list)
-            if mutated_signature == circuit_signature(anchor_gate_list):
-                continue
             if mutated_signature in seen_signatures:
                 continue
-
             try:
                 validate_circuit(mutated_gate_list, num_qubits)
             except ValueError:
                 continue
 
-            mutation_row = build_circuit_row(
-                circuit_id=_next_mutation_circuit_id(
-                    str(anchor["circuit_id"]), existing_ids
-                ),
+            child_id = f"{anchor['circuit_id']}_eq_{len(pair_rows):04d}"
+            while child_id in existing_ids:
+                child_id = f"{anchor['circuit_id']}_eq_{len(pair_rows) + attempts:04d}"
+            existing_ids.add(child_id)
+
+            layers = assign_gate_layers(gate_list, num_qubits)
+            window_layer_start = min(layers[left_idx], layers[right_idx])
+            window_layer_end = max(layers[left_idx], layers[right_idx])
+            child_row = build_circuit_row(
+                circuit_id=child_id,
                 gate_list=mutated_gate_list,
                 num_qubits=num_qubits,
-                split=str(anchor["split"]),
-                seed_gen=seed + attempts,
+                split=split,
+                seed_gen=derive_seed(
+                    cfg.global_seed, "equivalence_child", split, num_qubits, anchor["circuit_id"], left_idx
+                ),
                 origin_type="mutation",
                 parent_circuit_id=str(anchor["circuit_id"]),
-                mutation_op=op_name,
+                mutation_op="adjacent_commuting_swap",
                 lineage_depth=int(anchor.get("lineage_depth", 0)) + 1,
+                derivation_track="equivalence",
+                window_qubits_json=json.dumps(
+                    sorted(gate_qubits(gate_list[left_idx]) | gate_qubits(gate_list[right_idx])),
+                    separators=(",", ":"),
+                ),
+                window_layer_start=int(window_layer_start),
+                window_layer_end=int(window_layer_end),
+                window_gate_indices_json=json.dumps(
+                    [int(left_idx), int(right_idx)], separators=(",", ":")
+                ),
+                exp2_cache_json=json.dumps({}, separators=(",", ":")),
             )
-
-            if mutation_row["gate_count"] != int(anchor["gate_count"]):
-                continue
-            if mutation_row["two_qubit_count"] != int(anchor["two_qubit_count"]):
-                continue
-            if _budget_bucket(anchor, mutation_row, cfg) is None:
-                continue
-            if mutation_row["adjacency_matrix_json"] == anchor["adjacency_matrix_json"]:
-                continue
-
-            rows.append(mutation_row)
             seen_signatures.add(mutated_signature)
+            derived_rows.append(child_row)
+            pair_rows.append(
+                {
+                    "pair_id": f"{split}_q{num_qubits}_eq_{len(pair_rows):06d}",
+                    "split": split,
+                    "num_qubits": num_qubits,
+                    "circuit_i_id": str(anchor["circuit_id"]),
+                    "circuit_j_id": child_id,
+                    "parent_circuit_id": str(anchor["circuit_id"]),
+                    "equivalence_op": "adjacent_commuting_swap",
+                    "swap_left_index": int(left_idx),
+                    "swap_right_index": int(right_idx),
+                    "commutation_reason": str(reason),
+                    "window_gate_indices_json": json.dumps(
+                        [int(left_idx), int(right_idx)], separators=(",", ":")
+                    ),
+                }
+            )
             break
 
-    return rows
+    return derived_rows, pair_rows
 
 
-def build_pairs_for_group(
+def _ranking_attempt_limit(target_accepts: int, base_count: int, cfg: V0Config) -> int:
+    return max(int(target_accepts), max(1, int(base_count)) * int(cfg.max_pair_attempt_factor))
+
+
+def build_group_artifacts(
     group_df: pd.DataFrame,
     cfg: V0Config,
     oracle: Exp2Oracle,
     target_accepts: int,
-    seed: int,
-) -> GroupPairBuildResult:
-    if group_df.empty or target_accepts <= 0:
-        return GroupPairBuildResult([], {}, {}, {}, int(target_accepts))
+    existing_ids: set[str],
+    seen_signatures_by_qubit: dict[int, set[tuple[tuple[Any, ...], ...]]],
+) -> GroupBuildResult:
+    if group_df.empty:
+        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {})
 
-    rng = np.random.default_rng(seed)
-    candidates, source_targets = build_candidate_pairs(
-        group_df, target_accepts=target_accepts, cfg=cfg, seed=seed
+    generated_df = group_df[group_df["origin_type"] == "generated"].copy()
+    if generated_df.empty:
+        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {})
+
+    num_qubits = int(generated_df["num_qubits"].iloc[0])
+    split = str(generated_df["split"].iloc[0])
+    seen_signatures = seen_signatures_by_qubit.setdefault(num_qubits, set())
+
+    equivalence_rows, equivalence_pairs = _build_equivalence_rows_for_group(
+        generated_df,
+        cfg=cfg,
+        existing_ids=existing_ids,
+        seen_signatures_by_qubit=seen_signatures_by_qubit,
     )
-    if not candidates:
-        total_underfill = int(target_accepts) if cfg.pair_mode == "matched_budget" else 0
-        return GroupPairBuildResult(
-            [],
-            source_targets,
-            {key: 0 for key in source_targets},
-            dict(source_targets),
-            total_underfill,
-        )
 
-    by_id = {
-        str(row["circuit_id"]): row
-        for row in group_df[
-            [
-                "circuit_id",
-                "num_qubits",
-                "gate_list_json",
-                "gate_count",
-                "depth",
-                "two_qubit_count",
-                "split",
-            ]
-        ].to_dict("records")
-    }
-
-    rows: list[dict[str, Any]] = []
+    ranking_rows: list[dict[str, Any]] = []
+    ranking_derived_rows: list[dict[str, Any]] = []
     accepted = 0
-    accepted_source_counts = {key: 0 for key in source_targets}
-
-    for pair_idx, candidate in enumerate(candidates):
-        cid_i = candidate.circuit_i_id
-        cid_j = candidate.circuit_j_id
-        rec_i = by_id.get(cid_i)
-        rec_j = by_id.get(cid_j)
-        if rec_i is None or rec_j is None:
-            continue
-
-        gate_list_i = parse_gate_list(rec_i["gate_list_json"])
-        gate_list_j = parse_gate_list(rec_j["gate_list_json"])
-
-        result = compare_pair(
-            circuit_i=rec_i,
-            circuit_j=rec_j,
-            gate_list_i=gate_list_i,
-            gate_list_j=gate_list_j,
-            oracle=oracle,
-            m_tiers=cfg.m_tiers,
-            confidence=cfg.confidence,
-            margin_floor=cfg.margin_floor,
-            bootstrap_iters=cfg.bootstrap_iters,
-            rng=rng,
-        )
-
-        rows.append(
-            {
-                "pair_id": f"{rec_i['split']}_q{rec_i['num_qubits']}_{pair_idx:06d}",
-                "split": rec_i["split"],
-                "num_qubits": int(rec_i["num_qubits"]),
-                "circuit_i_id": cid_i,
-                "circuit_j_id": cid_j,
-                "label": int(result.label),
-                "estimated_margin": float(result.estimated_margin),
-                "confidence_score": float(result.confidence_score),
-                "sample_budget_used": int(result.sample_budget_used),
-                "status": result.status,
-                "seed_schedule_json": result.seed_schedule_json,
-                "ci_low": float(result.ci_low),
-                "ci_high": float(result.ci_high),
-                "pair_source": candidate.pair_source,
-                "budget_bucket": candidate.budget_bucket,
-                "anchor_circuit_id": candidate.anchor_circuit_id,
-                "mutation_op": candidate.mutation_op,
-                "delta_gate_count": int(rec_i["gate_count"]) - int(rec_j["gate_count"]),
-                "delta_two_qubit_count": int(rec_i["two_qubit_count"])
-                - int(rec_j["two_qubit_count"]),
-                "delta_depth": int(rec_i["depth"]) - int(rec_j["depth"]),
-            }
-        )
-
-        if result.status == "accepted":
-            accepted += 1
-            if candidate.pair_source in accepted_source_counts:
-                accepted_source_counts[candidate.pair_source] += 1
-            if accepted >= target_accepts:
-                break
-
-    underfill_source_counts = {
-        key: max(0, int(source_targets.get(key, 0)) - int(accepted_source_counts.get(key, 0)))
-        for key in source_targets
+    uncertain = 0
+    tier_accept_counts = {
+        _tier_label(qubit_count, layer_count): 0
+        for qubit_count, layer_count in cfg.window_tiers
     }
-    total_underfill = max(0, int(target_accepts) - int(accepted))
-    return GroupPairBuildResult(
-        rows=rows,
-        target_source_counts=source_targets,
-        accepted_source_counts=accepted_source_counts,
-        underfill_source_counts=underfill_source_counts,
-        total_underfill=total_underfill,
+    tier_underfill_counts = {
+        _tier_label(qubit_count, layer_count): 0
+        for qubit_count, layer_count in cfg.window_tiers
+    }
+
+    base_records = sorted(
+        generated_df.to_dict("records"), key=lambda row: str(row["circuit_id"])
+    )
+
+    for qubit_count, layer_count in cfg.window_tiers:
+        if accepted >= int(target_accepts):
+            break
+
+        tier_label = _tier_label(qubit_count, layer_count)
+        anchors = list(base_records)
+        anchor_rng = derive_rng(
+            cfg.global_seed, "ranking_anchor_order", split, num_qubits, tier_label
+        )
+        anchor_rng.shuffle(anchors)
+        attempts = 0
+        attempt_limit = _ranking_attempt_limit(target_accepts, len(anchors), cfg)
+
+        while accepted < int(target_accepts) and attempts < attempt_limit:
+            anchor = anchors[attempts % len(anchors)]
+            attempts += 1
+            anchor_gate_list = parse_gate_list(anchor["gate_list_json"])
+            windows = enumerate_wire_convex_windows(
+                gate_list=anchor_gate_list,
+                num_qubits=num_qubits,
+                window_qubits=int(qubit_count),
+                window_layers=int(layer_count),
+                gate_fraction_cap=cfg.window_gate_fraction_cap,
+                cz_fraction_cap=cfg.window_cz_fraction_cap,
+            )
+            if not windows:
+                continue
+
+            window_rng = derive_rng(
+                cfg.global_seed,
+                "ranking_windows",
+                split,
+                num_qubits,
+                tier_label,
+                anchor["circuit_id"],
+                attempts,
+            )
+            window_rng.shuffle(windows)
+            accepted_this_attempt = False
+
+            for window_index, window in enumerate(windows):
+                original_window_gate_list = _window_gate_list(anchor_gate_list, window)
+                for rewrite_attempt in range(MAX_RESYNTHESIS_ATTEMPTS_PER_WINDOW):
+                    rewrite_rng = derive_rng(
+                        cfg.global_seed,
+                        "local_resynthesis",
+                        split,
+                        num_qubits,
+                        tier_label,
+                        anchor["circuit_id"],
+                        window_index,
+                        rewrite_attempt,
+                    )
+                    new_window_gate_list = _generate_local_resynthesis(
+                        window=window,
+                        original_window_gate_list=original_window_gate_list,
+                        num_qubits=num_qubits,
+                        rng=rewrite_rng,
+                    )
+                    if new_window_gate_list is None:
+                        continue
+                    if circuit_signature(new_window_gate_list) == circuit_signature(
+                        original_window_gate_list
+                    ):
+                        continue
+
+                    passed_screen, distances, screen_seed_schedule = local_non_equivalence_screen(
+                        original_window_gate_list=original_window_gate_list,
+                        new_window_gate_list=new_window_gate_list,
+                        window_qubits=window.qubits,
+                        global_seed=cfg.global_seed,
+                        seed_tokens=(
+                            split,
+                            num_qubits,
+                            tier_label,
+                            anchor["circuit_id"],
+                            window_index,
+                            rewrite_attempt,
+                        ),
+                        probe_count=cfg.screen_probe_count,
+                        epsilon=cfg.screen_equiv_epsilon,
+                    )
+                    if not passed_screen:
+                        continue
+
+                    mutated_gate_list = _rewrite_window_gate_positions(
+                        anchor_gate_list, window, new_window_gate_list
+                    )
+                    mutated_signature = circuit_signature(mutated_gate_list)
+                    if mutated_signature in seen_signatures:
+                        continue
+
+                    try:
+                        validate_circuit(mutated_gate_list, num_qubits)
+                    except ValueError:
+                        continue
+
+                    child_id = f"{anchor['circuit_id']}_rank_{len(ranking_rows):04d}"
+                    while child_id in existing_ids:
+                        child_id = f"{anchor['circuit_id']}_rank_{len(ranking_rows) + rewrite_attempt + 1:04d}"
+                    existing_ids.add(child_id)
+
+                    child_row = build_circuit_row(
+                        circuit_id=child_id,
+                        gate_list=mutated_gate_list,
+                        num_qubits=num_qubits,
+                        split=split,
+                        seed_gen=derive_seed(
+                            cfg.global_seed,
+                            "ranking_child",
+                            split,
+                            num_qubits,
+                            tier_label,
+                            anchor["circuit_id"],
+                            window_index,
+                            rewrite_attempt,
+                        ),
+                        origin_type="mutation",
+                        parent_circuit_id=str(anchor["circuit_id"]),
+                        mutation_op="local_resynthesis",
+                        lineage_depth=int(anchor.get("lineage_depth", 0)) + 1,
+                        derivation_track="ranking",
+                        window_qubits_json=json.dumps(list(window.qubits), separators=(",", ":")),
+                        window_layer_start=int(window.layer_start),
+                        window_layer_end=int(window.layer_end),
+                        window_gate_indices_json=json.dumps(
+                            list(window.gate_indices), separators=(",", ":")
+                        ),
+                        exp2_cache_json=json.dumps({}, separators=(",", ":")),
+                    )
+
+                    compare_rng = derive_rng(
+                        cfg.global_seed,
+                        "pair_bootstrap",
+                        split,
+                        num_qubits,
+                        anchor["circuit_id"],
+                        child_id,
+                    )
+                    result = compare_pair_with_caching(
+                        circuit_i=anchor,
+                        circuit_j=child_row,
+                        gate_list_i=anchor_gate_list,
+                        gate_list_j=mutated_gate_list,
+                        oracle=oracle,
+                        cfg=cfg,
+                        rng=compare_rng,
+                    )
+
+                    ranking_derived_rows.append(child_row)
+                    ranking_rows.append(
+                        {
+                            "pair_id": f"{split}_q{num_qubits}_rank_{len(ranking_rows):06d}",
+                            "split": split,
+                            "num_qubits": num_qubits,
+                            "circuit_i_id": str(anchor["circuit_id"]),
+                            "circuit_j_id": child_id,
+                            "label": int(result.label),
+                            "estimated_margin": float(result.estimated_margin),
+                            "confidence_score": float(result.confidence_score),
+                            "sample_budget_used": int(result.sample_budget_used),
+                            "status": str(result.status),
+                            "ci_low": float(result.ci_low),
+                            "ci_high": float(result.ci_high),
+                            "exp2_seed_schedule_json": str(result.seed_schedule_json),
+                            "tier_used": tier_label,
+                            "parent_circuit_id": str(anchor["circuit_id"]),
+                            "window_qubits_json": json.dumps(
+                                list(window.qubits), separators=(",", ":")
+                            ),
+                            "window_layer_start": int(window.layer_start),
+                            "window_layer_end": int(window.layer_end),
+                            "window_gate_indices_json": json.dumps(
+                                list(window.gate_indices), separators=(",", ":")
+                            ),
+                            "screen_probe_distances_json": json.dumps(
+                                [float(x) for x in distances], separators=(",", ":")
+                            ),
+                            "screen_seed_schedule_json": json.dumps(
+                                [int(x) for x in screen_seed_schedule], separators=(",", ":")
+                            ),
+                            "delta_gate_count": int(anchor["gate_count"])
+                            - int(child_row["gate_count"]),
+                            "delta_two_qubit_count": int(anchor["two_qubit_count"])
+                            - int(child_row["two_qubit_count"]),
+                            "delta_depth": int(anchor["depth"]) - int(child_row["depth"]),
+                        }
+                    )
+                    seen_signatures.add(mutated_signature)
+                    if result.status == "accepted":
+                        accepted += 1
+                        tier_accept_counts[tier_label] += 1
+                    else:
+                        uncertain += 1
+                    accepted_this_attempt = True
+                    break
+
+                if accepted_this_attempt:
+                    break
+
+        if accepted < int(target_accepts):
+            tier_underfill_counts[tier_label] = int(target_accepts) - int(accepted)
+
+    return GroupBuildResult(
+        updated_source_records=base_records,
+        derived_rows=equivalence_rows + ranking_derived_rows,
+        ranking_rows=ranking_rows,
+        equivalence_rows=equivalence_pairs,
+        ranking_target=int(target_accepts),
+        ranking_accepted=int(accepted),
+        ranking_uncertain=int(uncertain),
+        tier_accept_counts=tier_accept_counts,
+        tier_underfill_counts=tier_underfill_counts,
     )

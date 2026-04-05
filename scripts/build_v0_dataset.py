@@ -19,6 +19,7 @@ from v0_dataset.pipeline import (
     run_estimate_exp2,
     run_generate_circuits,
     run_gold_audit,
+    run_re_audit,
     run_split,
     validate_schema,
 )
@@ -38,6 +39,7 @@ def parse_args() -> argparse.Namespace:
             "build-pairs",
             "gold-audit",
             "baseline",
+            "re-audit",
             "validate",
             "run-all",
         ],
@@ -56,69 +58,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include-qubit-8", action="store_true", help="Enable qubit-8 for generation"
     )
-    parser.add_argument(
-        "--pair-mode",
-        choices=["legacy_mix", "matched_budget"],
-        default="legacy_mix",
-        help="Pair builder strategy",
-    )
-    parser.add_argument(
-        "--matched-gate-tolerance",
-        type=int,
-        default=0,
-        help="Allowed gate-count delta for matched-budget pairs",
-    )
-    parser.add_argument(
-        "--matched-two-qubit-tolerance",
-        type=int,
-        default=0,
-        help="Allowed two-qubit-count delta for matched-budget pairs",
-    )
-    parser.add_argument(
-        "--matched-depth-tolerance",
-        type=int,
-        default=1,
-        help="Allowed depth delta for matched-budget pairs",
-    )
-    parser.add_argument(
-        "--matched-exact-budget-ratio",
-        type=float,
-        default=0.50,
-        help="Quota ratio for exact-budget matched pairs",
-    )
-    parser.add_argument(
-        "--matched-mutation-ratio",
-        type=float,
-        default=0.30,
-        help="Quota ratio for mutation-derived pairs",
-    )
-    parser.add_argument(
-        "--matched-random-ratio",
-        type=float,
-        default=0.20,
-        help="Quota ratio for random pairs in matched-budget mode",
-    )
-    parser.add_argument(
-        "--mutation-attempts-per-anchor",
-        type=int,
-        default=8,
-        help="Mutation attempts to try per anchor circuit",
-    )
-    parser.add_argument(
-        "--enable-experimental-cz-shift",
-        action="store_true",
-        help="Enable the experimental CZ temporal shift mutation operator",
-    )
-    parser.add_argument(
-        "--allow-mutation-of-mutation",
-        action="store_true",
-        help="Allow mutation circuits to be used as mutation anchors",
-    )
-    parser.add_argument(
-        "--disable-hard-near-budget-depth-only",
-        action="store_true",
-        help="Disable the depth-only near-budget fallback policy",
-    )
     return parser.parse_args()
 
 
@@ -132,19 +71,6 @@ def build_config(args: argparse.Namespace) -> V0Config:
     cfg.global_seed = int(args.global_seed)
     if args.include_qubit_8:
         cfg.include_qubit_8 = True
-    cfg.pair_mode = str(args.pair_mode)
-    cfg.matched_gate_tolerance = int(args.matched_gate_tolerance)
-    cfg.matched_two_qubit_tolerance = int(args.matched_two_qubit_tolerance)
-    cfg.matched_depth_tolerance = int(args.matched_depth_tolerance)
-    cfg.matched_exact_budget_ratio = float(args.matched_exact_budget_ratio)
-    cfg.matched_mutation_ratio = float(args.matched_mutation_ratio)
-    cfg.matched_random_ratio = float(args.matched_random_ratio)
-    cfg.mutation_attempts_per_anchor = int(args.mutation_attempts_per_anchor)
-    cfg.enable_experimental_cz_shift = bool(args.enable_experimental_cz_shift)
-    cfg.allow_mutation_of_mutation = bool(args.allow_mutation_of_mutation)
-    cfg.hard_near_budget_depth_only = not bool(
-        args.disable_hard_near_budget_depth_only
-    )
     return cfg
 
 
@@ -172,9 +98,12 @@ def main() -> int:
     elif args.command == "baseline":
         initialize_manifest(cfg)
         run_baseline(cfg)
+    elif args.command == "re-audit":
+        initialize_manifest(cfg)
+        run_re_audit(cfg)
     elif args.command == "validate":
-        circuits, pairs = load_both(cfg)
-        validate_schema(circuits, pairs)
+        circuits, ranking_pairs, equivalence_pairs = load_both(cfg)
+        validate_schema(circuits, ranking_pairs, equivalence_pairs)
         print("Schema validation passed.")
     elif args.command == "run-all":
         run_all(cfg)

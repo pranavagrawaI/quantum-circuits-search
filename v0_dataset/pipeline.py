@@ -22,10 +22,8 @@ from v0_dataset.io import (
     update_manifest,
     write_parquet,
 )
-from v0_dataset.pairs import (
-    build_pairs_for_group,
-    generate_mutation_rows_for_group,
-)
+from v0_dataset.pairs import build_group_artifacts, compare_pair_with_caching
+from v0_dataset.seeding import derive_seed, seed_derivation_recipe
 
 
 def _utc_now() -> str:
@@ -37,6 +35,7 @@ def initialize_manifest(cfg: V0Config) -> None:
     payload = {
         "created_at": _utc_now(),
         "config": cfg.to_dict(),
+        "seed_derivation": seed_derivation_recipe(),
         "stage_seeds": {
             "generate": cfg.stage_seed("generate"),
             "estimate": cfg.stage_seed("estimate"),
@@ -58,6 +57,12 @@ def _ensure_circuit_defaults(circuits: pd.DataFrame) -> pd.DataFrame:
         "parent_circuit_id": None,
         "mutation_op": None,
         "lineage_depth": 0,
+        "derivation_track": None,
+        "window_qubits_json": None,
+        "window_layer_start": None,
+        "window_layer_end": None,
+        "window_gate_indices_json": None,
+        "exp2_cache_json": json.dumps({}, separators=(",", ":")),
     }
     for col, default in defaults.items():
         if col not in circuits.columns:
@@ -96,6 +101,10 @@ def _estimate_exp2_for_indices(
         gate_list = parse_gate_list(row["gate_list_json"])
         circuit_id = str(row["circuit_id"])
         num_qubits = int(row["num_qubits"])
+        cache = {}
+        raw_cache = row.get("exp2_cache_json")
+        if isinstance(raw_cache, str) and raw_cache:
+            cache = json.loads(raw_cache)
         for m in cfg.m_tiers:
             out = oracle.estimate_exp2(
                 circuit_id=circuit_id,
@@ -105,6 +114,15 @@ def _estimate_exp2_for_indices(
             )
             circuits.at[idx, f"exp2_m{m}"] = float(out.estimate)
             circuits.at[idx, f"exp2_stderr_m{m}"] = float(out.stderr)
+            cache[str(int(m))] = {
+                "estimate": float(out.estimate),
+                "stderr": float(out.stderr),
+                "sample_count": int(out.sample_count),
+                "seed_schedule": oracle.seed_schedule(num_qubits, int(m)),
+            }
+        circuits.at[idx, "exp2_cache_json"] = json.dumps(
+            cache, sort_keys=True, separators=(",", ":")
+        )
 
     circuits["exp2_primary"] = circuits[f"exp2_m{max_m}"]
     return circuits
@@ -120,6 +138,52 @@ def _seed_signatures_by_qubit(
             circuit_signature(parse_gate_list(row["gate_list_json"]))
         )
     return out
+
+
+def _exp2_cache_lookup(row: pd.Series | dict[str, Any], m: int) -> dict[str, Any] | None:
+    raw = row.get("exp2_cache_json")
+    if not raw or (isinstance(raw, float) and np.isnan(raw)):
+        return None
+    cache = raw if isinstance(raw, dict) else json.loads(str(raw))
+    return cache.get(str(int(m)))
+
+
+def _ensure_exp2_estimate_for_index(
+    circuits: pd.DataFrame, cfg: V0Config, idx: int, m: int, oracle: Exp2Oracle
+) -> pd.DataFrame:
+    circuits = _ensure_circuit_defaults(circuits)
+    row = circuits.loc[int(idx)]
+    if _exp2_cache_lookup(row, int(m)) is not None:
+        return circuits
+
+    gate_list = parse_gate_list(row["gate_list_json"])
+    out = oracle.estimate_exp2(
+        circuit_id=str(row["circuit_id"]),
+        gate_list=gate_list,
+        num_qubits=int(row["num_qubits"]),
+        m=int(m),
+    )
+    raw_cache = row.get("exp2_cache_json")
+    cache = {} if not raw_cache or (isinstance(raw_cache, float) and np.isnan(raw_cache)) else json.loads(str(raw_cache))
+    cache[str(int(m))] = {
+        "estimate": float(out.estimate),
+        "stderr": float(out.stderr),
+        "sample_count": int(out.sample_count),
+        "seed_schedule": oracle.seed_schedule(int(row["num_qubits"]), int(m)),
+    }
+    circuits.at[int(idx), "exp2_cache_json"] = json.dumps(
+        cache, sort_keys=True, separators=(",", ":")
+    )
+    circuits.at[int(idx), f"exp2_m{int(m)}"] = float(out.estimate)
+    circuits.at[int(idx), f"exp2_stderr_m{int(m)}"] = float(out.stderr)
+    return circuits
+
+
+def _cached_exp2_estimate(row: pd.Series | dict[str, Any], m: int) -> float | None:
+    entry = _exp2_cache_lookup(row, int(m))
+    if entry is None:
+        return None
+    return float(entry["estimate"])
 
 
 def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
@@ -312,48 +376,15 @@ def _pair_targets_by_group(
 
 def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
-    if not cfg.allow_mutation_of_mutation:
-        circuits = circuits[circuits["origin_type"] != "mutation"].copy()
     if "split" not in circuits.columns or (circuits["split"] == "").all():
         raise RuntimeError(
             "Circuit split is missing. Run `split` stage before `build-pairs`."
         )
 
-    targets = _pair_targets_by_group(circuits, cfg)
-    if cfg.pair_mode == "matched_budget":
-        seen_signatures = _seed_signatures_by_qubit(circuits)
-        existing_ids = set(circuits["circuit_id"].astype(str).tolist())
-        mutation_rows: list[dict[str, Any]] = []
-
-        for (split, qubit), target in sorted(targets.items()):
-            if int(target) <= 0:
-                continue
-            group_df = circuits[
-                (circuits["split"] == split) & (circuits["num_qubits"] == qubit)
-            ].copy()
-            mutation_rows.extend(
-                generate_mutation_rows_for_group(
-                    group_df=group_df,
-                    target_accepts=int(target),
-                    cfg=cfg,
-                    seed=cfg.stage_seed("pairs")
-                    + (int(qubit) * 5000)
-                    + {"train": 101, "val": 202, "test": 303}.get(str(split), 909),
-                    seen_signatures_by_qubit=seen_signatures,
-                    existing_ids=existing_ids,
-                )
-            )
-
-        if mutation_rows:
-            mutation_df = pd.DataFrame(mutation_rows)
-            circuits = pd.concat([circuits, mutation_df], ignore_index=True)
-            new_indices = list(range(len(circuits) - len(mutation_df), len(circuits)))
-            circuits = _estimate_exp2_for_indices(circuits, cfg=cfg, indices=new_indices)
-    write_parquet(
-        circuits.sort_values(["num_qubits", "split", "circuit_id"]).reset_index(drop=True),
-        cfg.circuits_path,
-    )
-    circuits = read_parquet(cfg.circuits_path)
+    generated_only = circuits[circuits["origin_type"] == "generated"].copy()
+    targets = _pair_targets_by_group(generated_only, cfg)
+    seen_signatures = _seed_signatures_by_qubit(circuits)
+    existing_ids = set(circuits["circuit_id"].astype(str).tolist())
 
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("pairs"),
@@ -361,41 +392,62 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
         sigma=cfg.gaussian_kernel_sigma,
     )
 
-    pair_rows: list[dict[str, Any]] = []
-    per_group_targets: dict[str, dict[str, int]] = {}
-    per_group_accepted: dict[str, dict[str, int]] = {}
+    ranking_pair_rows: list[dict[str, Any]] = []
+    equivalence_pair_rows: list[dict[str, Any]] = []
+    derived_rows: list[dict[str, Any]] = []
+    per_group_targets: dict[str, int] = {}
+    per_group_accepted: dict[str, int] = {}
+    per_group_uncertain: dict[str, int] = {}
     per_group_underfill: dict[str, dict[str, int]] = {}
-    total_underfill = 0
+    per_group_tier_accepts: dict[str, dict[str, int]] = {}
+
     for (split, qubit), target in sorted(targets.items()):
-        group_df = circuits[
-            (circuits["split"] == split) & (circuits["num_qubits"] == qubit)
+        group_df = generated_only[
+            (generated_only["split"] == split) & (generated_only["num_qubits"] == qubit)
         ].copy()
-        result = build_pairs_for_group(
+        result = build_group_artifacts(
             group_df=group_df,
             cfg=cfg,
             oracle=oracle,
             target_accepts=int(target),
-            seed=cfg.stage_seed("sampling")
-            + (int(qubit) * 1000)
-            + {"train": 11, "val": 22, "test": 33}.get(str(split), 99),
+            existing_ids=existing_ids,
+            seen_signatures_by_qubit=seen_signatures,
         )
-        pair_rows.extend(result.rows)
+        ranking_pair_rows.extend(result.ranking_rows)
+        equivalence_pair_rows.extend(result.equivalence_rows)
+        derived_rows.extend(result.derived_rows)
         group_key = f"{split}_q{int(qubit)}"
-        if result.target_source_counts:
-            per_group_targets[group_key] = {
-                str(k): int(v) for k, v in result.target_source_counts.items()
-            }
-            per_group_accepted[group_key] = {
-                str(k): int(v) for k, v in result.accepted_source_counts.items()
-            }
-            per_group_underfill[group_key] = {
-                str(k): int(v) for k, v in result.underfill_source_counts.items()
-            }
-            total_underfill += int(result.total_underfill)
+        per_group_targets[group_key] = int(result.ranking_target)
+        per_group_accepted[group_key] = int(result.ranking_accepted)
+        per_group_uncertain[group_key] = int(result.ranking_uncertain)
+        per_group_underfill[group_key] = {
+            str(k): int(v) for k, v in result.tier_underfill_counts.items()
+        }
+        per_group_tier_accepts[group_key] = {
+            str(k): int(v) for k, v in result.tier_accept_counts.items()
+        }
 
-    pairs = pd.DataFrame(pair_rows)
-    if pairs.empty:
-        pairs = pd.DataFrame(
+        if result.updated_source_records:
+            updates = {
+                str(row["circuit_id"]): row.get("exp2_cache_json")
+                for row in result.updated_source_records
+            }
+            mask = circuits["circuit_id"].astype(str).isin(updates)
+            for idx in circuits[mask].index:
+                cid = str(circuits.at[idx, "circuit_id"])
+                circuits.at[idx, "exp2_cache_json"] = updates[cid]
+
+    if derived_rows:
+        circuits = pd.concat([circuits, pd.DataFrame(derived_rows)], ignore_index=True)
+
+    circuits = circuits.sort_values(["num_qubits", "split", "circuit_id"]).reset_index(
+        drop=True
+    )
+    write_parquet(circuits, cfg.circuits_path)
+
+    ranking_pairs = pd.DataFrame(ranking_pair_rows)
+    if ranking_pairs.empty:
+        ranking_pairs = pd.DataFrame(
             columns=[
                 "pair_id",
                 "split",
@@ -407,52 +459,53 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                 "confidence_score",
                 "sample_budget_used",
                 "status",
-                "seed_schedule_json",
                 "ci_low",
                 "ci_high",
-                "pair_source",
-                "budget_bucket",
-                "anchor_circuit_id",
-                "mutation_op",
+                "exp2_seed_schedule_json",
+                "tier_used",
+                "parent_circuit_id",
+                "window_qubits_json",
+                "window_layer_start",
+                "window_layer_end",
+                "window_gate_indices_json",
+                "screen_probe_distances_json",
+                "screen_seed_schedule_json",
                 "delta_gate_count",
                 "delta_two_qubit_count",
                 "delta_depth",
             ]
         )
+    equivalence_pairs = pd.DataFrame(equivalence_pair_rows)
+    if equivalence_pairs.empty:
+        equivalence_pairs = pd.DataFrame(
+            columns=[
+                "pair_id",
+                "split",
+                "num_qubits",
+                "circuit_i_id",
+                "circuit_j_id",
+                "parent_circuit_id",
+                "equivalence_op",
+                "swap_left_index",
+                "swap_right_index",
+                "commutation_reason",
+                "window_gate_indices_json",
+            ]
+        )
 
-    write_parquet(pairs, cfg.pairs_path)
+    write_parquet(ranking_pairs, cfg.ranking_pairs_path)
+    write_parquet(equivalence_pairs, cfg.equivalence_pairs_path)
 
-    accepted = int((pairs["status"] == "accepted").sum()) if not pairs.empty else 0
-    uncertain = int((pairs["status"] == "uncertain").sum()) if not pairs.empty else 0
+    accepted = int((ranking_pairs["status"] == "accepted").sum()) if not ranking_pairs.empty else 0
+    uncertain = int((ranking_pairs["status"] == "uncertain").sum()) if not ranking_pairs.empty else 0
     unresolved_fraction = float(uncertain / max(1, accepted + uncertain))
-
+    total_underfill = max(
+        0, int(cfg.target_accepted_pairs_total) - int(accepted)
+    )
     by_bucket = {}
-    if not pairs.empty:
-        g = pairs.groupby(["split", "num_qubits", "status"]).size()
+    if not ranking_pairs.empty:
+        g = ranking_pairs.groupby(["split", "num_qubits", "status"]).size()
         by_bucket = {f"{k[0]}_q{k[1]}_{k[2]}": int(v) for k, v in g.to_dict().items()}
-    pair_source_counts = {}
-    if not pairs.empty and "pair_source" in pairs.columns:
-        pair_source_counts = {
-            str(k): int(v) for k, v in pairs["pair_source"].value_counts().to_dict().items()
-        }
-    accepted_source_counts = {}
-    if not pairs.empty and "pair_source" in pairs.columns:
-        accepted_source_counts = {
-            str(k): int(v)
-            for k, v in pairs[pairs["status"] == "accepted"]["pair_source"]
-            .value_counts()
-            .to_dict()
-            .items()
-        }
-    accepted_budget_counts = {}
-    if not pairs.empty and "budget_bucket" in pairs.columns:
-        accepted_budget_counts = {
-            str(k): int(v)
-            for k, v in pairs[pairs["status"] == "accepted"]["budget_bucket"]
-            .value_counts()
-            .to_dict()
-            .items()
-        }
 
     update_manifest(
         cfg.manifest_path,
@@ -460,24 +513,24 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
             "stages": {
                 "build-pairs": {
                     "completed_at": _utc_now(),
-                    "accepted_pairs": accepted,
-                    "uncertain_pairs": uncertain,
+                    "ranking_pairs_total": int(len(ranking_pairs)),
+                    "equivalence_pairs_total": int(len(equivalence_pairs)),
+                    "ranking_pairs_accepted": accepted,
+                    "ranking_pairs_uncertain": uncertain,
                     "unresolved_fraction": unresolved_fraction,
                     "by_bucket": by_bucket,
-                    "pair_mode": cfg.pair_mode,
-                    "pair_source_counts": pair_source_counts,
-                    "accepted_source_counts": accepted_source_counts,
-                    "accepted_budget_counts": accepted_budget_counts,
-                    "target_source_counts_by_group": per_group_targets,
-                    "accepted_source_counts_by_group": per_group_accepted,
-                    "underfill_source_counts_by_group": per_group_underfill,
+                    "target_counts_by_group": per_group_targets,
+                    "accepted_counts_by_group": per_group_accepted,
+                    "uncertain_counts_by_group": per_group_uncertain,
+                    "tier_accept_counts_by_group": per_group_tier_accepts,
+                    "underfill_by_group": per_group_underfill,
                     "total_underfill": int(total_underfill),
                     "target_accepted_pairs_total": cfg.target_accepted_pairs_total,
                 }
             }
         },
     )
-    return pairs
+    return ranking_pairs
 
 
 def _select_gold_subset(circuits: pd.DataFrame, cfg: V0Config) -> pd.DataFrame:
@@ -521,16 +574,11 @@ def _pairwise_rank_agreement(
 
 
 def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
-    circuits = read_parquet(cfg.circuits_path)
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if circuits.empty:
         raise RuntimeError("circuits.parquet is empty")
 
     max_tier = max(cfg.m_tiers)
-    if f"exp2_m{max_tier}" not in circuits.columns:
-        raise RuntimeError(
-            "Exp2 estimates missing. Run `estimate-exp2` before `gold-audit`."
-        )
-
     gold = _select_gold_subset(circuits, cfg)
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("gold"),
@@ -539,12 +587,22 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
     )
 
     rows = []
-    for _, row in gold.iterrows():
+    circuit_index_by_id = {
+        str(circuits.at[idx, "circuit_id"]): int(idx) for idx in circuits.index
+    }
+    for _, gold_row in gold.iterrows():
+        circuit_idx = circuit_index_by_id[str(gold_row["circuit_id"])]
+        circuits = _ensure_exp2_estimate_for_index(
+            circuits, cfg, int(circuit_idx), max_tier, oracle
+        )
+        row = circuits.loc[int(circuit_idx)]
         gate_list = parse_gate_list(row["gate_list_json"])
         circuit_id = str(row["circuit_id"])
         num_qubits = int(row["num_qubits"])
 
-        rough = float(row[f"exp2_m{max_tier}"])
+        rough = _cached_exp2_estimate(row, max_tier)
+        if rough is None:
+            raise RuntimeError("Failed to populate rough Exp2 cache for gold audit")
         high = oracle.estimate_exp2(
             circuit_id=circuit_id,
             gate_list=gate_list,
@@ -605,41 +663,20 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
     manifest = load_manifest(cfg.manifest_path)
     build_pairs_stage = manifest.get("stages", {}).get("build-pairs", {})
     unresolved_fraction = None
-    pair_source_counts: dict[str, int] | None = None
-    accepted_source_counts: dict[str, int] | None = None
-    accepted_budget_counts: dict[str, int] | None = None
-    target_source_counts_by_group: dict[str, dict[str, int]] | None = None
-    accepted_source_counts_by_group: dict[str, dict[str, int]] | None = None
-    underfill_source_counts_by_group: dict[str, dict[str, int]] | None = None
+    tier_accept_counts_by_group: dict[str, dict[str, int]] | None = None
+    target_counts_by_group: dict[str, int] | None = None
+    accepted_counts_by_group: dict[str, int] | None = None
+    underfill_by_group: dict[str, dict[str, int]] | None = None
     total_underfill = build_pairs_stage.get("total_underfill")
-    if cfg.pairs_path.exists():
-        pairs = read_parquet(cfg.pairs_path)
+    if cfg.ranking_pairs_path.exists():
+        pairs = read_parquet(cfg.ranking_pairs_path)
         if not pairs.empty:
             unresolved_fraction = float((pairs["status"] == "uncertain").mean())
-            if "pair_source" in pairs.columns:
-                pair_source_counts = {
-                    str(k): int(v)
-                    for k, v in pairs["pair_source"].value_counts().to_dict().items()
-                }
-                accepted_source_counts = {
-                    str(k): int(v)
-                    for k, v in pairs[pairs["status"] == "accepted"]["pair_source"]
-                    .value_counts()
-                    .to_dict()
-                    .items()
-                }
-            if "budget_bucket" in pairs.columns:
-                accepted_budget_counts = {
-                    str(k): int(v)
-                    for k, v in pairs[pairs["status"] == "accepted"]["budget_bucket"]
-                    .value_counts()
-                    .to_dict()
-                    .items()
-                }
     if build_pairs_stage:
-        target_source_counts_by_group = build_pairs_stage.get("target_source_counts_by_group")
-        accepted_source_counts_by_group = build_pairs_stage.get("accepted_source_counts_by_group")
-        underfill_source_counts_by_group = build_pairs_stage.get("underfill_source_counts_by_group")
+        target_counts_by_group = build_pairs_stage.get("target_counts_by_group")
+        accepted_counts_by_group = build_pairs_stage.get("accepted_counts_by_group")
+        tier_accept_counts_by_group = build_pairs_stage.get("tier_accept_counts_by_group")
+        underfill_by_group = build_pairs_stage.get("underfill_by_group")
 
     lines = [
         "# V0 Label Stability Audit",
@@ -669,32 +706,21 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                 "",
             ]
         )
-    if pair_source_counts:
-        lines.extend(["## Pair Sources"])
-        for key, value in sorted(pair_source_counts.items()):
-            lines.append(f"- {key}: {value}")
-        lines.append("")
-    if accepted_source_counts or accepted_budget_counts or total_underfill is not None:
+    if total_underfill is not None:
         lines.extend(["## Hard-Mode Coverage"])
-        if accepted_source_counts:
-            for key, value in sorted(accepted_source_counts.items()):
-                lines.append(f"- Accepted `{key}` pairs: {value}")
-        if accepted_budget_counts:
-            for key, value in sorted(accepted_budget_counts.items()):
-                lines.append(f"- Accepted `{key}` budget bucket: {value}")
         if total_underfill is not None:
             lines.append(f"- Total underfill: {int(total_underfill)}")
         lines.append("")
-    if target_source_counts_by_group or accepted_source_counts_by_group or underfill_source_counts_by_group:
+    if target_counts_by_group or accepted_counts_by_group or tier_accept_counts_by_group or underfill_by_group:
         lines.extend(["## Per-Bucket Hard Targets"])
-        for group_key in sorted((target_source_counts_by_group or {}).keys()):
-            targets = (target_source_counts_by_group or {}).get(group_key, {})
-            accepted_by_source = (accepted_source_counts_by_group or {}).get(group_key, {})
-            underfill_by_source = (underfill_source_counts_by_group or {}).get(group_key, {})
-            lines.append(f"- {group_key} targets: {targets}")
-            lines.append(f"- {group_key} accepted: {accepted_by_source}")
-            lines.append(f"- {group_key} underfill: {underfill_by_source}")
+        for group_key in sorted((target_counts_by_group or {}).keys()):
+            lines.append(f"- {group_key} target: {(target_counts_by_group or {}).get(group_key)}")
+            lines.append(f"- {group_key} accepted: {(accepted_counts_by_group or {}).get(group_key)}")
+            lines.append(f"- {group_key} tier accepts: {(tier_accept_counts_by_group or {}).get(group_key, {})}")
+            lines.append(f"- {group_key} underfill: {(underfill_by_group or {}).get(group_key, {})}")
         lines.append("")
+
+    write_parquet(circuits, cfg.circuits_path)
 
     with open(cfg.audit_report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -715,12 +741,10 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                     "kendall": tau,
                     "pairwise_agreement": pair_agreement,
                     "unresolved_fraction": unresolved_fraction,
-                    "pair_source_counts": pair_source_counts,
-                    "accepted_source_counts": accepted_source_counts,
-                    "accepted_budget_counts": accepted_budget_counts,
-                    "target_source_counts_by_group": target_source_counts_by_group,
-                    "accepted_source_counts_by_group": accepted_source_counts_by_group,
-                    "underfill_source_counts_by_group": underfill_source_counts_by_group,
+                    "target_counts_by_group": target_counts_by_group,
+                    "accepted_counts_by_group": accepted_counts_by_group,
+                    "tier_accept_counts_by_group": tier_accept_counts_by_group,
+                    "underfill_by_group": underfill_by_group,
                     "total_underfill": total_underfill,
                     "seed_schedule": gold_seed_schedule,
                 }
@@ -773,10 +797,10 @@ def _fit_baseline_family(
 
 def run_baseline(cfg: V0Config) -> dict[str, Any]:
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
-    pairs = read_parquet(cfg.pairs_path)
+    pairs = read_parquet(cfg.ranking_pairs_path)
 
     if pairs.empty:
-        raise RuntimeError("pairs.parquet is empty")
+        raise RuntimeError("ranking_pairs.parquet is empty")
 
     accepted = pairs[pairs["status"] == "accepted"].copy()
     if accepted.empty:
@@ -978,7 +1002,92 @@ def run_all(cfg: V0Config) -> None:
     run_baseline(cfg)
 
 
-def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
+def run_re_audit(cfg: V0Config) -> dict[str, Any]:
+    circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
+    ranking_pairs = read_parquet(cfg.ranking_pairs_path)
+    if ranking_pairs.empty:
+        raise RuntimeError("ranking_pairs.parquet is empty")
+
+    oracle = Exp2Oracle(
+        base_seed=cfg.stage_seed("pairs"),
+        max_m=max(cfg.m_tiers),
+        sigma=cfg.gaussian_kernel_sigma,
+    )
+    by_id = {
+        str(row["circuit_id"]): row
+        for row in circuits.to_dict("records")
+    }
+
+    changed_status = 0
+    changed_label = 0
+    resolved_from_uncertain = 0
+    report_lines = [
+        "# Re-audit Report",
+        "",
+        f"Generated at: {_utc_now()}",
+        f"Audit tiers: {list(cfg.m_tiers)}",
+        "",
+    ]
+
+    for row in ranking_pairs.to_dict("records"):
+        rec_i = by_id[str(row["circuit_i_id"])]
+        rec_j = by_id[str(row["circuit_j_id"])]
+        gate_list_i = parse_gate_list(rec_i["gate_list_json"])
+        gate_list_j = parse_gate_list(rec_j["gate_list_json"])
+        result = compare_pair_with_caching(
+            circuit_i=rec_i,
+            circuit_j=rec_j,
+            gate_list_i=gate_list_i,
+            gate_list_j=gate_list_j,
+            oracle=oracle,
+            cfg=cfg,
+            rng=np.random.default_rng(
+                derive_seed(
+                    cfg.global_seed,
+                    "re_audit_bootstrap",
+                    str(row["pair_id"]),
+                    str(row["circuit_i_id"]),
+                    str(row["circuit_j_id"]),
+                )
+            ),
+        )
+        if str(row["status"]) != result.status:
+            changed_status += 1
+            if str(row["status"]) == "uncertain" and result.status == "accepted":
+                resolved_from_uncertain += 1
+        if int(row["label"]) != int(result.label):
+            changed_label += 1
+
+    report_lines.extend(
+        [
+            f"- Audited pairs: {len(ranking_pairs)}",
+            f"- Status changes: {changed_status}",
+            f"- Label changes: {changed_label}",
+            f"- Uncertain -> accepted: {resolved_from_uncertain}",
+        ]
+    )
+
+    with open(cfg.re_audit_report_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(report_lines))
+
+    write_parquet(pd.DataFrame(list(by_id.values())), cfg.circuits_path)
+    payload = {
+        "completed_at": _utc_now(),
+        "audited_pairs": int(len(ranking_pairs)),
+        "status_changes": int(changed_status),
+        "label_changes": int(changed_label),
+        "uncertain_to_accepted": int(resolved_from_uncertain),
+        "report_path": str(cfg.re_audit_report_path),
+    }
+    update_manifest(cfg.manifest_path, {"stages": {"re-audit": payload}})
+    return payload
+
+
+def validate_schema(
+    circuits: pd.DataFrame,
+    ranking_pairs: pd.DataFrame,
+    equivalence_pairs: pd.DataFrame,
+) -> None:
     required_circuit_cols = {
         "circuit_id",
         "split",
@@ -996,6 +1105,12 @@ def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
         "parent_circuit_id",
         "mutation_op",
         "lineage_depth",
+        "derivation_track",
+        "window_qubits_json",
+        "window_layer_start",
+        "window_layer_end",
+        "window_gate_indices_json",
+        "exp2_cache_json",
         "dag_nodes",
         "dag_edges",
         "dag_density",
@@ -1008,7 +1123,7 @@ def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
         "path_depth_mean_norm",
         "path_depth_std_norm",
     }
-    required_pair_cols = {
+    required_ranking_pair_cols = {
         "pair_id",
         "split",
         "num_qubits",
@@ -1019,26 +1134,53 @@ def validate_schema(circuits: pd.DataFrame, pairs: pd.DataFrame) -> None:
         "confidence_score",
         "sample_budget_used",
         "status",
-        "seed_schedule_json",
-        "pair_source",
-        "budget_bucket",
-        "anchor_circuit_id",
-        "mutation_op",
+        "ci_low",
+        "ci_high",
+        "exp2_seed_schedule_json",
+        "tier_used",
+        "parent_circuit_id",
+        "window_qubits_json",
+        "window_layer_start",
+        "window_layer_end",
+        "window_gate_indices_json",
+        "screen_probe_distances_json",
+        "screen_seed_schedule_json",
         "delta_gate_count",
         "delta_two_qubit_count",
         "delta_depth",
     }
+    required_equivalence_pair_cols = {
+        "pair_id",
+        "split",
+        "num_qubits",
+        "circuit_i_id",
+        "circuit_j_id",
+        "parent_circuit_id",
+        "equivalence_op",
+        "swap_left_index",
+        "swap_right_index",
+        "commutation_reason",
+        "window_gate_indices_json",
+    }
 
     missing_c = sorted(required_circuit_cols - set(circuits.columns))
-    missing_p = sorted(required_pair_cols - set(pairs.columns))
+    missing_r = sorted(required_ranking_pair_cols - set(ranking_pairs.columns))
+    missing_e = sorted(required_equivalence_pair_cols - set(equivalence_pairs.columns))
 
     if missing_c:
         raise RuntimeError(f"circuits.parquet missing required columns: {missing_c}")
-    if missing_p:
-        raise RuntimeError(f"pairs.parquet missing required columns: {missing_p}")
+    if missing_r:
+        raise RuntimeError(
+            f"ranking_pairs.parquet missing required columns: {missing_r}"
+        )
+    if missing_e:
+        raise RuntimeError(
+            f"equivalence_pairs.parquet missing required columns: {missing_e}"
+        )
 
 
-def load_both(cfg: V0Config) -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_both(cfg: V0Config) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     circuits = read_parquet(cfg.circuits_path)
-    pairs = read_parquet(cfg.pairs_path)
-    return circuits, pairs
+    ranking_pairs = read_parquet(cfg.ranking_pairs_path)
+    equivalence_pairs = read_parquet(cfg.equivalence_pairs_path)
+    return circuits, ranking_pairs, equivalence_pairs
