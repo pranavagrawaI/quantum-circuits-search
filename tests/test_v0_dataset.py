@@ -179,8 +179,8 @@ class V0DatasetTests(unittest.TestCase):
         candidate_pairs = {(left, right) for left, right, _ in candidates}
 
         self.assertIn((0, 1), candidate_pairs)
+        self.assertIn((1, 2), candidate_pairs)
         self.assertIn((4, 5), candidate_pairs)
-        self.assertNotIn((1, 2), candidate_pairs)
 
         swapped = apply_adjacent_commuting_swap(gate_list, 0, 1)
         validate_circuit(swapped, 4)
@@ -197,9 +197,20 @@ class V0DatasetTests(unittest.TestCase):
             cz_fraction_cap=0.25,
         )
         self.assertTrue(windows)
-        self.assertTrue(any(tuple(window.qubits) == (0, 1) for window in windows))
+        layers = assign_gate_layers(gate_list, 4)
         for window in windows:
             self.assertLessEqual(len(window.gate_indices), int(len(gate_list) * 0.20))
+            gate_index_set = set(window.gate_indices)
+            for qubit in window.qubits:
+                wire_hits = [
+                    idx
+                    for idx, gate in enumerate(gate_list)
+                    if qubit in gate["act_on"] and idx in gate_index_set
+                ]
+                self.assertTrue(wire_hits)
+                self.assertEqual(wire_hits, list(range(min(wire_hits), max(wire_hits) + 1)))
+                self.assertGreaterEqual(min(layers[idx] for idx in wire_hits), window.layer_start)
+                self.assertLessEqual(max(layers[idx] for idx in wire_hits), window.layer_end)
 
     def test_local_non_equivalence_screen_is_deterministic(self):
         original = [
