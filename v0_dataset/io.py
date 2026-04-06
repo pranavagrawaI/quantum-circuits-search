@@ -40,15 +40,23 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
         return {}
-    with open(p, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Manifest is corrupt: {p}. Remove it or choose a fresh artifact_root."
+        ) from exc
 
 
 def save_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
     p = Path(path)
     ensure_dir(p.parent)
-    with open(p, "w", encoding="utf-8") as f:
+    tmp = p.with_suffix(f"{p.suffix}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
+        f.flush()
+    tmp.replace(p)
 
 
 def update_manifest(path: str | Path, payload: dict[str, Any]) -> dict[str, Any]:

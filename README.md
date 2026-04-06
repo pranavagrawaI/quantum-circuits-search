@@ -56,3 +56,67 @@ python scripts/build_v0_dataset.py run-all --artifact-root artifacts/v0_custom -
 python scripts/build_v0_dataset.py run-all --include-qubit-8
 python scripts/build_v0_dataset.py run-all --artifact-root artifacts/v0.1_hard
 ```
+
+Hard-mode per-qubit policy overrides still flow through `--config-json`. Example:
+
+```json
+{
+  "artifact_root": "artifacts/v0.1_hard",
+  "window_tiers_by_qubits": {
+    "4": [[2, 2], [2, 3], [3, 2], [3, 3]],
+    "5": [[2, 2], [2, 3], [3, 2], [3, 3]]
+  },
+  "window_gate_fraction_cap_by_qubits": {
+    "4": 0.35,
+    "5": 0.25
+  },
+  "uncertain_retry_m_tiers_by_qubits": {
+    "4": [2000, 5000],
+    "5": [2000, 5000]
+  }
+}
+```
+
+```bash
+python scripts/build_v0_dataset.py run-all --config-json hard_mode.json
+```
+
+Benchmark Exp2 backends:
+
+```bash
+python scripts/benchmark_exp2_backend.py --qubits 4,6,7 --m-values 200,1000,5000 --warmups 1 --repeats 3
+```
+
+### GPU Runtime Notes
+
+The batched Exp2 backend in `v0_dataset/exp2.py` can use `tensorcircuit` with TensorFlow.
+For GPU execution inside the project virtualenv, install TensorFlow with bundled CUDA wheels:
+
+```bash
+uv pip install --python .venv/bin/python 'tensorflow[and-cuda]'
+```
+
+The CUDA shared libraries from the `nvidia-*` wheels must be visible via `LD_LIBRARY_PATH`.
+The local `.venv/bin/activate` script has been patched to prepend the required
+`site-packages/nvidia/*/lib` directories automatically on activation.
+
+Validate GPU visibility after `source .venv/bin/activate`:
+
+```bash
+python - <<'PY'
+import tensorflow as tf
+print(tf.config.list_physical_devices('GPU'))
+PY
+```
+
+### TensorCircuit Compatibility Note
+
+`tensorcircuit==0.12.0` is not fully compatible with `numpy==2.4.x` out of the box.
+In the current local environment, a small hotfix was required inside `.venv/`:
+
+- replace `np.reshape(..., newshape=...)` with `np.reshape(..., shape=...)`
+- replace `np.ComplexWarning` with `np.exceptions.ComplexWarning`
+
+Those edits are local-only because `.venv/` is git-ignored. If the virtualenv is rebuilt,
+the compatibility patch must be reapplied unless the upstream package is fixed or the
+dependency stack is pinned to a compatible NumPy release.

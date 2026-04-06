@@ -6,6 +6,13 @@ from typing import Any
 
 import numpy as np
 
+try:
+    import tensorcircuit as tc
+    import tensorflow as tf
+except Exception:
+    tc = None
+    tf = None
+
 
 def _u3_matrix(theta: float, phi: float, lam: float) -> np.ndarray:
     c = math.cos(theta / 2.0)
@@ -62,6 +69,20 @@ def _sample_probabilities_for_seed(
     return probs
 
 
+def _sample_probabilities_for_seeds_numpy(
+    gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
+) -> np.ndarray:
+    if len(seeds) == 0:
+        return np.empty((0, 2**num_qubits), dtype=np.float64)
+    return np.stack(
+        [
+            _sample_probabilities_for_seed(gate_list, num_qubits, int(seed))
+            for seed in seeds
+        ],
+        axis=0,
+    )
+
+
 def _sample_uniform_simplex(num_qubits: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     points = (2**num_qubits) - 1
@@ -83,20 +104,30 @@ def _linear_time_mmd_terms(
     if x_samples.shape[0] % 2 == 1:
         raise ValueError("Number of samples must be even for linear-time MMD estimator")
 
-    terms = []
-    for i in range(0, x_samples.shape[0], 2):
-        x1 = x_samples[i]
-        x2 = x_samples[i + 1]
-        y1 = y_samples[i]
-        y2 = y_samples[i + 1]
-        term = (
-            _rbf_kernel(x1, x2, sigma)
-            + _rbf_kernel(y1, y2, sigma)
-            - _rbf_kernel(x1, y2, sigma)
-            - _rbf_kernel(x2, y1, sigma)
-        )
-        terms.append(term)
-    return np.array(terms, dtype=np.float64)
+    x1 = x_samples[0::2]
+    x2 = x_samples[1::2]
+    y1 = y_samples[0::2]
+    y2 = y_samples[1::2]
+
+    def _rbf_kernel_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        diff = a - b
+        sq_norm = np.sum(diff * diff, axis=1)
+        return np.exp(-sq_norm / (4.0 * sigma))
+
+    return (
+        _rbf_kernel_rows(x1, x2)
+        + _rbf_kernel_rows(y1, y2)
+        - _rbf_kernel_rows(x1, y2)
+        - _rbf_kernel_rows(x2, y1)
+    ).astype(np.float64, copy=False)
+
+
+def _circuit_signature(
+    gate_list: list[dict[str, Any]],
+) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    return tuple(
+        (str(gate["name"]), tuple(int(q) for q in gate["act_on"])) for gate in gate_list
+    )
 
 
 @dataclass
@@ -110,7 +141,9 @@ class Exp2Estimate:
 class Exp2Oracle:
     """Deterministic Exp2 oracle with per-circuit caching for tier escalation."""
 
-    def __init__(self, base_seed: int, max_m: int, sigma: float) -> None:
+    def __init__(
+        self, base_seed: int, max_m: int, sigma: float, backend: str = "auto"
+    ) -> None:
         if max_m < 2:
             raise ValueError("max_m must be >= 2")
         if max_m % 2 == 1:
@@ -118,10 +151,16 @@ class Exp2Oracle:
         self.base_seed = int(base_seed)
         self.max_m = int(max_m)
         self.sigma = float(sigma)
+        self._requested_backend = str(backend)
+        self.backend_name = self._resolve_backend_name(str(backend))
+        self._tensor_backend_failed = False
 
         self._sample_seed_schedule: dict[int, np.ndarray] = {}
         self._uniform_samples: dict[int, np.ndarray] = {}
         self._cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._compiled_probability_runners: dict[
+            tuple[int, tuple[tuple[str, tuple[int, ...]], ...]], Any
+        ] = {}
 
     def seed_schedule(self, num_qubits: int, m: int) -> list[int]:
         m_eff = self._normalize_m(m)
@@ -165,36 +204,38 @@ class Exp2Oracle:
 
         if key not in self._cache:
             self._cache[key] = {
-                "x_samples": [],
-                "h_terms": [],
+                "x_samples": np.empty((0, 2**num_qubits), dtype=np.float64),
+                "h_terms": np.empty(0, dtype=np.float64),
                 "computed_samples": 0,
             }
         entry = self._cache[key]
 
-        while entry["computed_samples"] < m_eff:
-            idx = entry["computed_samples"]
-            seed = int(self._sample_seed_schedule[num_qubits][idx])
-            probs = _sample_probabilities_for_seed(gate_list, num_qubits, seed)
-            entry["x_samples"].append(probs)
-            entry["computed_samples"] += 1
+        computed_samples = int(entry["computed_samples"])
+        if computed_samples < m_eff:
+            seeds = self._sample_seed_schedule[num_qubits][computed_samples:m_eff]
+            probs = self._sample_probabilities_batch(gate_list, num_qubits, seeds)
+            if computed_samples == 0:
+                entry["x_samples"] = probs
+            else:
+                entry["x_samples"] = np.concatenate([entry["x_samples"], probs], axis=0)
+            entry["computed_samples"] = int(m_eff)
 
         needed_blocks = m_eff // 2
-        while len(entry["h_terms"]) < needed_blocks:
-            block_idx = len(entry["h_terms"])
-            i = 2 * block_idx
-            x1 = entry["x_samples"][i]
-            x2 = entry["x_samples"][i + 1]
-            y1 = self._uniform_samples[num_qubits][i]
-            y2 = self._uniform_samples[num_qubits][i + 1]
-            term = (
-                _rbf_kernel(x1, x2, self.sigma)
-                + _rbf_kernel(y1, y2, self.sigma)
-                - _rbf_kernel(x1, y2, self.sigma)
-                - _rbf_kernel(x2, y1, self.sigma)
+        existing_blocks = len(entry["h_terms"])
+        if existing_blocks < needed_blocks:
+            start = 2 * existing_blocks
+            stop = 2 * needed_blocks
+            new_terms = _linear_time_mmd_terms(
+                entry["x_samples"][start:stop],
+                self._uniform_samples[num_qubits][start:stop],
+                self.sigma,
             )
-            entry["h_terms"].append(float(term))
+            if existing_blocks == 0:
+                entry["h_terms"] = new_terms
+            else:
+                entry["h_terms"] = np.concatenate([entry["h_terms"], new_terms], axis=0)
 
-        return np.array(entry["h_terms"][:needed_blocks], dtype=np.float64)
+        return np.array(entry["h_terms"][:needed_blocks], dtype=np.float64, copy=False)
 
     def _ensure_qubit_init(self, num_qubits: int) -> None:
         if num_qubits in self._sample_seed_schedule:
@@ -219,6 +260,91 @@ class Exp2Oracle:
         if m_eff % 2 == 1:
             m_eff -= 1
         return m_eff
+
+    def _resolve_backend_name(self, backend: str) -> str:
+        if backend not in {"auto", "numpy", "tensorcircuit"}:
+            raise ValueError(f"Unsupported Exp2 backend: {backend}")
+        if backend == "auto":
+            return "tensorcircuit" if tc is not None and tf is not None else "numpy"
+        if backend == "tensorcircuit" and (tc is None or tf is None):
+            raise RuntimeError(
+                "tensorcircuit backend requested but tensorcircuit/tensorflow are unavailable"
+            )
+        return backend
+
+    def _sample_probabilities_batch(
+        self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
+    ) -> np.ndarray:
+        if len(seeds) == 0:
+            return np.empty((0, 2**num_qubits), dtype=np.float64)
+        if self.backend_name == "tensorcircuit":
+            try:
+                return self._sample_probabilities_batch_tensorcircuit(
+                    gate_list, num_qubits, seeds
+                )
+            except Exception:
+                if self._requested_backend == "tensorcircuit":
+                    raise
+                self.backend_name = "numpy"
+                self._tensor_backend_failed = True
+        return _sample_probabilities_for_seeds_numpy(gate_list, num_qubits, seeds)
+
+    def _sample_parameter_batch(
+        self, gate_list: list[dict[str, Any]], seeds: np.ndarray
+    ) -> np.ndarray:
+        param_count = 3 * sum(1 for gate in gate_list if gate["name"] == "U3")
+        if param_count == 0:
+            return np.empty((len(seeds), 0), dtype=np.float64)
+
+        out = np.empty((len(seeds), param_count), dtype=np.float64)
+        for idx, seed in enumerate(seeds):
+            rng = np.random.default_rng(int(seed))
+            out[idx] = rng.uniform(-2.0 * np.pi, 2.0 * np.pi, size=param_count)
+        return out
+
+    def _sample_probabilities_batch_tensorcircuit(
+        self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
+    ) -> np.ndarray:
+        tc.set_backend("tensorflow")
+        tc.set_dtype("complex128")
+
+        signature = (int(num_qubits), _circuit_signature(gate_list))
+        runner = self._compiled_probability_runners.get(signature)
+        if runner is None:
+            runner = self._build_tensorcircuit_runner(gate_list, num_qubits)
+            self._compiled_probability_runners[signature] = runner
+
+        params = self._sample_parameter_batch(gate_list, seeds)
+        param_batch = tf.convert_to_tensor(params, dtype=getattr(tf, tc.rdtypestr))
+        probs = runner(param_batch)
+        return np.array(probs, dtype=np.float64)
+
+    def _build_tensorcircuit_runner(
+        self, gate_list: list[dict[str, Any]], num_qubits: int
+    ) -> Any:
+        def circuit_runner(params: Any) -> Any:
+            circuit = tc.Circuit(num_qubits)
+            param_idx = 0
+            for gate in gate_list:
+                if gate["name"] == "U3":
+                    qubit = int(gate["act_on"][0])
+                    circuit.u(
+                        qubit,
+                        theta=params[param_idx],
+                        phi=params[param_idx + 1],
+                        lbd=params[param_idx + 2],
+                    )
+                    param_idx += 3
+                elif gate["name"] == "CZ":
+                    circuit.cz(int(gate["act_on"][0]), int(gate["act_on"][1]))
+                else:
+                    raise ValueError(
+                        f"Unsupported gate type in Exp2 estimator: {gate['name']}"
+                    )
+            probs = circuit.probability()
+            return tf.cast(tf.math.real(probs), dtype=tf.float64)
+
+        return tc.backend.vmap(circuit_runner, vectorized_argnums=0)
 
 
 def estimate_exp2(

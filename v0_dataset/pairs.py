@@ -58,6 +58,16 @@ class GroupBuildResult:
     ranking_uncertain: int
     tier_accept_counts: dict[str, int]
     tier_underfill_counts: dict[str, int]
+    retry_attempts: int
+    retry_accepted: int
+    retry_exhausted: int
+
+
+@dataclass(frozen=True)
+class RetrySummary:
+    attempted: bool
+    accepted: bool
+    exhausted: bool
 
 
 def bootstrap_mean_ci(
@@ -188,6 +198,18 @@ def _compare_pair_at_tier(
     )
 
 
+def _ci_excludes_zero(low: float, high: float) -> bool:
+    return (high < 0.0) or (low > 0.0)
+
+
+def _is_variance_limited_uncertain(result: CompareResult, cfg: V0Config) -> bool:
+    if str(result.status) != "uncertain":
+        return False
+    if _ci_excludes_zero(float(result.ci_low), float(result.ci_high)):
+        return False
+    return abs(float(result.estimated_margin)) >= float(cfg.margin_floor)
+
+
 def _clone_gate_list(gate_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -251,6 +273,29 @@ def compare_pair_with_caching(
     cfg: V0Config,
     rng: np.random.Generator,
 ) -> CompareResult:
+    result, _ = compare_pair_with_retry(
+        circuit_i=circuit_i,
+        circuit_j=circuit_j,
+        gate_list_i=gate_list_i,
+        gate_list_j=gate_list_j,
+        oracle=oracle,
+        cfg=cfg,
+        rng=rng,
+        allow_retry=False,
+    )
+    return result
+
+
+def compare_pair_with_retry(
+    circuit_i: dict[str, Any],
+    circuit_j: dict[str, Any],
+    gate_list_i: list[dict[str, Any]],
+    gate_list_j: list[dict[str, Any]],
+    oracle: Exp2Oracle,
+    cfg: V0Config,
+    rng: np.random.Generator,
+    allow_retry: bool,
+) -> tuple[CompareResult, RetrySummary]:
     last_result: CompareResult | None = None
     for m in sorted(int(x) for x in cfg.m_tiers):
         _ensure_exp2_cache_entry(circuit_i, gate_list_i, oracle, int(m))
@@ -269,11 +314,43 @@ def compare_pair_with_caching(
         )
         last_result = result
         if result.status == "accepted":
-            return result
+            return result, RetrySummary(False, False, False)
 
     if last_result is None:
         raise RuntimeError("No m tiers configured for pair comparison")
-    return last_result
+    if not allow_retry or not _is_variance_limited_uncertain(last_result, cfg):
+        return last_result, RetrySummary(False, False, False)
+
+    retry_tiers = [
+        int(m)
+        for m in cfg.uncertain_retry_m_tiers_for(int(circuit_i["num_qubits"]))
+        if int(m) > int(last_result.sample_budget_used)
+    ]
+    if not retry_tiers:
+        return last_result, RetrySummary(False, False, False)
+
+    attempted = False
+    for m in retry_tiers:
+        attempted = True
+        _ensure_exp2_cache_entry(circuit_i, gate_list_i, oracle, int(m))
+        _ensure_exp2_cache_entry(circuit_j, gate_list_j, oracle, int(m))
+        result = _compare_pair_at_tier(
+            circuit_i=circuit_i,
+            circuit_j=circuit_j,
+            gate_list_i=gate_list_i,
+            gate_list_j=gate_list_j,
+            oracle=oracle,
+            m=int(m),
+            confidence=cfg.confidence,
+            margin_floor=cfg.margin_floor,
+            bootstrap_iters=cfg.bootstrap_iters,
+            rng=rng,
+        )
+        last_result = result
+        if result.status == "accepted":
+            return result, RetrySummary(True, True, False)
+
+    return last_result, RetrySummary(attempted, False, attempted)
 
 
 def adjacent_commuting_candidates(
@@ -700,11 +777,11 @@ def build_group_artifacts(
     progress_hook: Callable[[str], None] | None = None,
 ) -> GroupBuildResult:
     if group_df.empty:
-        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {})
+        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {}, 0, 0, 0)
 
     generated_df = group_df[group_df["origin_type"] == "generated"].copy()
     if generated_df.empty:
-        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {})
+        return GroupBuildResult([], [], [], [], int(target_accepts), 0, 0, {}, {}, 0, 0, 0)
 
     num_qubits = int(generated_df["num_qubits"].iloc[0])
     split = str(generated_df["split"].iloc[0])
@@ -725,20 +802,23 @@ def build_group_artifacts(
     ranking_derived_rows: list[dict[str, Any]] = []
     accepted = 0
     uncertain = 0
+    retry_attempts = 0
+    retry_accepted = 0
+    retry_exhausted = 0
     tier_accept_counts = {
         _tier_label(qubit_count, layer_count): 0
-        for qubit_count, layer_count in cfg.window_tiers
+        for qubit_count, layer_count in cfg.window_tiers_for(num_qubits)
     }
     tier_underfill_counts = {
         _tier_label(qubit_count, layer_count): 0
-        for qubit_count, layer_count in cfg.window_tiers
+        for qubit_count, layer_count in cfg.window_tiers_for(num_qubits)
     }
 
     base_records = sorted(
         generated_df.to_dict("records"), key=lambda row: str(row["circuit_id"])
     )
 
-    for qubit_count, layer_count in cfg.window_tiers:
+    for qubit_count, layer_count in cfg.window_tiers_for(num_qubits):
         if accepted >= int(target_accepts):
             break
 
@@ -762,7 +842,7 @@ def build_group_artifacts(
                 num_qubits=num_qubits,
                 window_qubits=int(qubit_count),
                 window_layers=int(layer_count),
-                gate_fraction_cap=cfg.window_gate_fraction_cap,
+                gate_fraction_cap=cfg.window_gate_fraction_cap_for(num_qubits),
                 cz_fraction_cap=cfg.window_cz_fraction_cap,
             )
             if not windows:
@@ -879,7 +959,7 @@ def build_group_artifacts(
                         anchor["circuit_id"],
                         child_id,
                     )
-                    result = compare_pair_with_caching(
+                    result, retry_summary = compare_pair_with_retry(
                         circuit_i=anchor,
                         circuit_j=child_row,
                         gate_list_i=anchor_gate_list,
@@ -887,7 +967,14 @@ def build_group_artifacts(
                         oracle=oracle,
                         cfg=cfg,
                         rng=compare_rng,
+                        allow_retry=True,
                     )
+                    if retry_summary.attempted:
+                        retry_attempts += 1
+                    if retry_summary.accepted:
+                        retry_accepted += 1
+                    if retry_summary.exhausted:
+                        retry_exhausted += 1
 
                     ranking_derived_rows.append(child_row)
                     ranking_rows.append(
@@ -960,4 +1047,7 @@ def build_group_artifacts(
         ranking_uncertain=int(uncertain),
         tier_accept_counts=tier_accept_counts,
         tier_underfill_counts=tier_underfill_counts,
+        retry_attempts=int(retry_attempts),
+        retry_accepted=int(retry_accepted),
+        retry_exhausted=int(retry_exhausted),
     )

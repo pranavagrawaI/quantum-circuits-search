@@ -4,9 +4,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 
+import v0_dataset.exp2 as exp2_module
 from v0_dataset.circuit import (
     assign_gate_layers,
     build_circuit_rows,
@@ -15,12 +18,15 @@ from v0_dataset.circuit import (
     validate_circuit,
 )
 from v0_dataset.config import V0Config
+from v0_dataset.exp2 import Exp2Oracle
 from v0_dataset.io import load_manifest, read_parquet
 from v0_dataset.pairs import (
     adjacent_commuting_candidates,
     apply_adjacent_commuting_swap,
+    build_group_artifacts,
     compare_pair,
     compare_pair_with_caching,
+    compare_pair_with_retry,
     enumerate_wire_convex_windows,
     local_non_equivalence_screen,
 )
@@ -76,6 +82,44 @@ class TrackingOracle:
         return list(range(int(m)))
 
 
+class RetryOracle:
+    def __init__(self, base_terms: list[float], retry_terms: list[float]) -> None:
+        self.base_terms = np.array(base_terms, dtype=float)
+        self.retry_terms = np.array(retry_terms, dtype=float)
+        self.estimate_calls: list[int] = []
+
+    def estimate_exp2(self, circuit_id, gate_list, num_qubits, m):
+        self.estimate_calls.append(int(m))
+        terms = self.get_h_terms(circuit_id, gate_list, num_qubits, m)
+
+        class Out:
+            def __init__(self, values: np.ndarray, sample_budget: int) -> None:
+                self.estimate = float(values.mean()) if len(values) else 0.0
+                self.stderr = 0.0
+                self.sample_count = int(sample_budget)
+
+        return Out(terms, int(m))
+
+    def get_h_terms(self, circuit_id, gate_list, num_qubits, m):
+        values = self.base_terms if int(m) <= 20 else self.retry_terms
+        if circuit_id == "A":
+            return values.copy()
+        return np.zeros_like(values)
+
+    def seed_schedule(self, num_qubits, m):
+        return list(range(int(m)))
+
+
+class BatchTrackingExp2Oracle(Exp2Oracle):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.batch_sizes: list[int] = []
+
+    def _sample_probabilities_batch(self, gate_list, num_qubits, seeds):
+        self.batch_sizes.append(int(len(seeds)))
+        return super()._sample_probabilities_batch(gate_list, num_qubits, seeds)
+
+
 class V0DatasetTests(unittest.TestCase):
     def _pipeline_cfg(self, td: str) -> V0Config:
         return V0Config(
@@ -89,6 +133,9 @@ class V0DatasetTests(unittest.TestCase):
             target_accepted_pairs_total=12,
             gold_subset_size=8,
             global_seed=42,
+            window_tiers_by_qubits={},
+            window_gate_fraction_cap_by_qubits={},
+            uncertain_retry_m_tiers_by_qubits={},
         )
 
     def _commuting_fixture(self) -> list[dict[str, object]]:
@@ -292,6 +339,251 @@ class V0DatasetTests(unittest.TestCase):
         self.assertIn('"40"', circuit_a["exp2_cache_json"])
         self.assertNotIn('"60"', circuit_a["exp2_cache_json"])
 
+    def test_config_override_helpers_and_json_round_trip(self):
+        cfg = V0Config(
+            window_tiers=[(2, 2)],
+            window_tiers_by_qubits={5: [(2, 3)]},
+            window_gate_fraction_cap_by_qubits={5: 0.3},
+            uncertain_retry_m_tiers_by_qubits={5: [5000, 2000, 5000]},
+        )
+        self.assertEqual(cfg.window_tiers_for(4), [(2, 2)])
+        self.assertEqual(cfg.window_tiers_for(5), [(2, 3)])
+        self.assertEqual(cfg.window_gate_fraction_cap_for(4), 0.20)
+        self.assertEqual(cfg.window_gate_fraction_cap_for(5), 0.3)
+        self.assertEqual(cfg.uncertain_retry_m_tiers_for(4), [])
+        self.assertEqual(cfg.uncertain_retry_m_tiers_for(5), [2000, 5000])
+        self.assertEqual(cfg.max_compare_m, 5000)
+        self.assertEqual(V0Config().gate_count_range_for(4), (10, 29))
+        self.assertEqual(V0Config().gate_count_range_for(5), (15, 34))
+        self.assertEqual(V0Config().gate_count_range_for(8), (30, 49))
+        self.assertEqual(
+            V0Config(gate_count_min=12, gate_count_max=16).gate_count_range_for(4),
+            (12, 16),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cfg.json"
+            cfg.to_json(path)
+            loaded = V0Config.from_json(path)
+
+        self.assertEqual(loaded.window_tiers_for(5), [(2, 3)])
+        self.assertEqual(loaded.window_gate_fraction_cap_for(5), 0.3)
+        self.assertEqual(loaded.uncertain_retry_m_tiers_for(5), [2000, 5000])
+
+    def test_build_group_artifacts_uses_per_qubit_window_policy(self):
+        row = {
+            "circuit_id": "anchor_q4",
+            "split": "train",
+            "num_qubits": 4,
+            "origin_type": "generated",
+            "gate_list_json": json.dumps(self._window_fixture(), separators=(",", ":")),
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+        observed: list[tuple[int, int, float]] = []
+
+        def fake_enumerate_windows(
+            gate_list,
+            num_qubits,
+            window_qubits,
+            window_layers,
+            gate_fraction_cap,
+            cz_fraction_cap,
+        ):
+            observed.append((int(window_qubits), int(window_layers), float(gate_fraction_cap)))
+            return []
+
+        with patch(
+            "v0_dataset.pairs._build_equivalence_rows_for_group",
+            return_value=([], []),
+        ), patch(
+            "v0_dataset.pairs.enumerate_wire_convex_windows",
+            side_effect=fake_enumerate_windows,
+        ):
+            result = build_group_artifacts(
+                group_df=pd.DataFrame([row]),
+                cfg=V0Config(
+                    max_pair_attempt_factor=1,
+                    uncertain_retry_m_tiers_by_qubits={},
+                ),
+                oracle=TrackingOracle(),
+                target_accepts=1,
+                existing_ids=set(),
+                seen_signatures_by_qubit={},
+            )
+
+        self.assertEqual(result.ranking_rows, [])
+        self.assertEqual(
+            observed,
+            [(2, 2, 0.35), (2, 3, 0.35), (3, 2, 0.35), (3, 3, 0.35)],
+        )
+
+    def test_compare_pair_with_retry_accepts_ci_only_pair(self):
+        oracle = RetryOracle(
+            base_terms=[0.02] * 6 + [-0.01] * 4,
+            retry_terms=([0.02] * 6 + [-0.01] * 4) * 2,
+        )
+        cfg = V0Config(
+            m_tiers=[20],
+            bootstrap_iters=5000,
+            uncertain_retry_m_tiers_by_qubits={4: [40]},
+        )
+        circuit_a = {
+            "circuit_id": "A",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+        circuit_b = {
+            "circuit_id": "B",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+
+        result, retry_summary = compare_pair_with_retry(
+            circuit_i=circuit_a,
+            circuit_j=circuit_b,
+            gate_list_i=[],
+            gate_list_j=[],
+            oracle=oracle,
+            cfg=cfg,
+            rng=np.random.default_rng(123),
+            allow_retry=True,
+        )
+
+        self.assertTrue(retry_summary.attempted)
+        self.assertTrue(retry_summary.accepted)
+        self.assertFalse(retry_summary.exhausted)
+        self.assertEqual(result.status, "accepted")
+        self.assertEqual(result.sample_budget_used, 40)
+        self.assertEqual(oracle.estimate_calls, [20, 20, 40, 40])
+
+    def test_compare_pair_with_retry_skips_low_margin_pair(self):
+        oracle = RetryOracle(
+            base_terms=[0.015] * 5 + [-0.01] * 5,
+            retry_terms=([0.02] * 6 + [-0.01] * 4) * 2,
+        )
+        cfg = V0Config(
+            m_tiers=[20],
+            bootstrap_iters=5000,
+            uncertain_retry_m_tiers_by_qubits={4: [40]},
+        )
+        circuit_a = {
+            "circuit_id": "A",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+        circuit_b = {
+            "circuit_id": "B",
+            "num_qubits": 4,
+            "exp2_cache_json": json.dumps({}, separators=(",", ":")),
+        }
+
+        result, retry_summary = compare_pair_with_retry(
+            circuit_i=circuit_a,
+            circuit_j=circuit_b,
+            gate_list_i=[],
+            gate_list_j=[],
+            oracle=oracle,
+            cfg=cfg,
+            rng=np.random.default_rng(123),
+            allow_retry=True,
+        )
+
+        self.assertFalse(retry_summary.attempted)
+        self.assertFalse(retry_summary.accepted)
+        self.assertFalse(retry_summary.exhausted)
+        self.assertEqual(result.status, "uncertain")
+        self.assertEqual(result.sample_budget_used, 20)
+        self.assertEqual(oracle.estimate_calls, [20, 20])
+
+    def test_exp2_oracle_auto_falls_back_to_numpy_when_tensor_backend_missing(self):
+        oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01)
+        self.assertEqual(oracle.backend_name, "numpy")
+
+    def test_exp2_batch_sampling_matches_sequential_reference_on_q4(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+        ]
+        oracle = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        terms = oracle.get_h_terms("q4_ref", gate_list, 4, 20)
+        seeds = np.array(oracle.seed_schedule(4, 20), dtype=np.int64)
+
+        sequential_probs = np.stack(
+            [
+                exp2_module._sample_probabilities_for_seed(gate_list, 4, int(seed))
+                for seed in seeds
+            ],
+            axis=0,
+        )
+        expected_terms = exp2_module._linear_time_mmd_terms(
+            sequential_probs, oracle._uniform_samples[4][:20], oracle.sigma
+        )
+
+        np.testing.assert_allclose(terms, expected_terms, rtol=0.0, atol=0.0)
+
+    def test_exp2_oracle_only_batches_missing_samples_when_tier_escalates(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+        ]
+        oracle = BatchTrackingExp2Oracle(
+            base_seed=31, max_m=40, sigma=0.01, backend="numpy"
+        )
+
+        oracle.get_h_terms("tiered", gate_list, 4, 20)
+        oracle.get_h_terms("tiered", gate_list, 4, 40)
+
+        self.assertEqual(oracle.batch_sizes, [20, 20])
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None and exp2_module.tf is not None,
+        "tensorcircuit/tensorflow not installed",
+    )
+    def test_exp2_tensorcircuit_backend_smoke(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+        ]
+        oracle = Exp2Oracle(base_seed=7, max_m=20, sigma=0.01, backend="tensorcircuit")
+
+        out = oracle.estimate_exp2("tc_smoke", gate_list, 2, 20)
+
+        self.assertEqual(oracle.backend_name, "tensorcircuit")
+        self.assertEqual(out.sample_count, 20)
+        self.assertTrue(np.isfinite(out.estimate))
+        self.assertTrue(np.isfinite(out.stderr))
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None and exp2_module.tf is not None,
+        "tensorcircuit/tensorflow not installed",
+    )
+    def test_exp2_tensorcircuit_matches_numpy_reference_on_q4(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+        ]
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_tc = Exp2Oracle(
+            base_seed=29, max_m=20, sigma=0.01, backend="tensorcircuit"
+        )
+
+        h_np = oracle_np.get_h_terms("q4_tc_ref", gate_list, 4, 20)
+        h_tc = oracle_tc.get_h_terms("q4_tc_ref", gate_list, 4, 20)
+
+        np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
+
     def test_pipeline_writes_split_artifacts_and_provenance(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = self._pipeline_cfg(td)
@@ -351,6 +643,9 @@ class V0DatasetTests(unittest.TestCase):
             self.assertIn("target_counts_by_group", build_pairs_stage)
             self.assertIn("accepted_counts_by_group", build_pairs_stage)
             self.assertIn("tier_accept_counts_by_group", build_pairs_stage)
+            self.assertIn("retry_attempts_by_group", build_pairs_stage)
+            self.assertIn("retry_accepted_by_group", build_pairs_stage)
+            self.assertIn("retry_exhausted_by_group", build_pairs_stage)
             self.assertIn("seed_derivation", manifest)
 
     def test_split_rerun_preserves_parent_split_for_derived_circuits(self):
@@ -401,6 +696,10 @@ class V0DatasetTests(unittest.TestCase):
             re_audit_report = Path(cfg.re_audit_report_path).read_text(encoding="utf-8")
             self.assertIn("# Re-audit Report", re_audit_report)
             self.assertIn("Status changes", re_audit_report)
+            self.assertIn("Retry attempts", re_audit_report)
+            self.assertIn("Retry accepted", re_audit_report)
+            self.assertIn("Retry exhausted", re_audit_report)
+            self.assertIn("retry_attempts", audit_payload)
             self.assertIn("report_path", audit_payload)
 
 

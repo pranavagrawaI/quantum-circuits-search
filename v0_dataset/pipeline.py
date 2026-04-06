@@ -22,7 +22,10 @@ from v0_dataset.io import (
     update_manifest,
     write_parquet,
 )
-from v0_dataset.pairs import build_group_artifacts, compare_pair_with_caching
+from v0_dataset.pairs import (
+    build_group_artifacts,
+    compare_pair_with_retry,
+)
 from v0_dataset.seeding import derive_seed, seed_derivation_recipe
 
 
@@ -240,12 +243,13 @@ def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for qubit in cfg.active_qubits:
         seed = cfg.stage_seed("generate") + (qubit * 10000)
+        gate_count_min, gate_count_max = cfg.gate_count_range_for(int(qubit))
         rows.extend(
             build_circuit_rows(
                 num_qubits=qubit,
                 circuits_per_qubit=cfg.circuits_per_qubit,
-                gate_count_min=cfg.gate_count_min,
-                gate_count_max=cfg.gate_count_max,
+                gate_count_min=gate_count_min,
+                gate_count_max=gate_count_max,
                 seed=seed,
             )
         )
@@ -316,7 +320,9 @@ def _stratified_split_indices(
     out = {"train": [], "val": [], "test": []}
 
     tmp = group_df.copy().sort_values(["gate_count", "circuit_id"]).copy()
-    tmp["gate_bin"] = ((tmp["gate_count"] - cfg.gate_count_min) // 4).astype(int)
+    num_qubits = int(tmp["num_qubits"].iloc[0]) if not tmp.empty else 0
+    gate_count_min, _ = cfg.gate_count_range_for(num_qubits)
+    tmp["gate_bin"] = ((tmp["gate_count"] - gate_count_min) // 4).astype(int)
 
     for _, sub in tmp.groupby("gate_bin"):
         ordered_sub = sub.sort_values(["circuit_id"]).copy()
@@ -476,7 +482,7 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
 
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("pairs"),
-        max_m=max(cfg.m_tiers),
+        max_m=cfg.max_compare_m,
         sigma=cfg.gaussian_kernel_sigma,
     )
 
@@ -488,6 +494,9 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     per_group_uncertain: dict[str, int] = {}
     per_group_underfill: dict[str, dict[str, int]] = {}
     per_group_tier_accepts: dict[str, dict[str, int]] = {}
+    per_group_retry_attempts: dict[str, int] = {}
+    per_group_retry_accepted: dict[str, int] = {}
+    per_group_retry_exhausted: dict[str, int] = {}
 
     for (split, qubit), target in sorted(targets.items()):
         _log(f"build-pairs: group={split}_q{int(qubit)} target_ranking_pairs={int(target)}")
@@ -518,6 +527,9 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
         per_group_tier_accepts[group_key] = {
             str(k): int(v) for k, v in result.tier_accept_counts.items()
         }
+        per_group_retry_attempts[group_key] = int(result.retry_attempts)
+        per_group_retry_accepted[group_key] = int(result.retry_accepted)
+        per_group_retry_exhausted[group_key] = int(result.retry_exhausted)
 
         if result.updated_source_records:
             updates = {
@@ -619,6 +631,9 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                     "accepted_counts_by_group": per_group_accepted,
                     "uncertain_counts_by_group": per_group_uncertain,
                     "tier_accept_counts_by_group": per_group_tier_accepts,
+                    "retry_attempts_by_group": per_group_retry_attempts,
+                    "retry_accepted_by_group": per_group_retry_accepted,
+                    "retry_exhausted_by_group": per_group_retry_exhausted,
                     "underfill_by_group": per_group_underfill,
                     "total_underfill": int(total_underfill),
                     "target_accepted_pairs_total": cfg.target_accepted_pairs_total,
@@ -1146,17 +1161,35 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
 
     oracle = Exp2Oracle(
         base_seed=cfg.stage_seed("pairs"),
-        max_m=max(cfg.m_tiers),
+        max_m=cfg.max_compare_m,
         sigma=cfg.gaussian_kernel_sigma,
     )
     by_id = {
         str(row["circuit_id"]): row
         for row in circuits.to_dict("records")
     }
+    manifest = load_manifest(cfg.manifest_path)
+    stored_targets = (
+        manifest.get("stages", {}).get("build-pairs", {}).get("target_counts_by_group", {})
+    )
+    target_counts_by_group = {
+        str(group_key): int(target) for group_key, target in stored_targets.items()
+    }
+    for (split, qubit), target in _pair_targets_by_group(
+        circuits[circuits["origin_type"] == "generated"].copy(), cfg
+    ).items():
+        target_counts_by_group.setdefault(f"{split}_q{int(qubit)}", int(target))
 
     changed_status = 0
     changed_label = 0
     resolved_from_uncertain = 0
+    retry_attempts = 0
+    retry_accepted = 0
+    retry_exhausted = 0
+    retry_attempts_by_group: dict[str, int] = {}
+    retry_accepted_by_group: dict[str, int] = {}
+    retry_exhausted_by_group: dict[str, int] = {}
+    accepted_so_far_by_group: dict[str, int] = {}
     report_lines = [
         "# Re-audit Report",
         "",
@@ -1166,11 +1199,12 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
     ]
 
     for position, row in enumerate(ranking_pairs.to_dict("records"), start=1):
+        group_key = f"{str(row['split'])}_q{int(row['num_qubits'])}"
         rec_i = by_id[str(row["circuit_i_id"])]
         rec_j = by_id[str(row["circuit_j_id"])]
         gate_list_i = parse_gate_list(rec_i["gate_list_json"])
         gate_list_j = parse_gate_list(rec_j["gate_list_json"])
-        result = compare_pair_with_caching(
+        result, retry_summary = compare_pair_with_retry(
             circuit_i=rec_i,
             circuit_j=rec_j,
             gate_list_i=gate_list_i,
@@ -1186,13 +1220,34 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
                     str(row["circuit_j_id"]),
                 )
             ),
+            allow_retry=int(accepted_so_far_by_group.get(group_key, 0))
+            < int(target_counts_by_group.get(group_key, len(ranking_pairs))),
         )
+        if retry_summary.attempted:
+            retry_attempts += 1
+            retry_attempts_by_group[group_key] = int(
+                retry_attempts_by_group.get(group_key, 0) + 1
+            )
+        if retry_summary.accepted:
+            retry_accepted += 1
+            retry_accepted_by_group[group_key] = int(
+                retry_accepted_by_group.get(group_key, 0) + 1
+            )
+        if retry_summary.exhausted:
+            retry_exhausted += 1
+            retry_exhausted_by_group[group_key] = int(
+                retry_exhausted_by_group.get(group_key, 0) + 1
+            )
         if str(row["status"]) != result.status:
             changed_status += 1
             if str(row["status"]) == "uncertain" and result.status == "accepted":
                 resolved_from_uncertain += 1
         if int(row["label"]) != int(result.label):
             changed_label += 1
+        if result.status == "accepted":
+            accepted_so_far_by_group[group_key] = int(
+                accepted_so_far_by_group.get(group_key, 0) + 1
+            )
         if (
             position == 1
             or position == len(ranking_pairs)
@@ -1206,6 +1261,9 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
             f"- Status changes: {changed_status}",
             f"- Label changes: {changed_label}",
             f"- Uncertain -> accepted: {resolved_from_uncertain}",
+            f"- Retry attempts: {retry_attempts}",
+            f"- Retry accepted: {retry_accepted}",
+            f"- Retry exhausted: {retry_exhausted}",
         ]
     )
 
@@ -1219,6 +1277,12 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         "status_changes": int(changed_status),
         "label_changes": int(changed_label),
         "uncertain_to_accepted": int(resolved_from_uncertain),
+        "retry_attempts": int(retry_attempts),
+        "retry_accepted": int(retry_accepted),
+        "retry_exhausted": int(retry_exhausted),
+        "retry_attempts_by_group": retry_attempts_by_group,
+        "retry_accepted_by_group": retry_accepted_by_group,
+        "retry_exhausted_by_group": retry_exhausted_by_group,
         "report_path": str(cfg.re_audit_report_path),
     }
     update_manifest(cfg.manifest_path, {"stages": {"re-audit": payload}})
