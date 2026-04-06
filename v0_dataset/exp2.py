@@ -39,7 +39,9 @@ def _apply_single_qubit(
 
 def _apply_cz(state: np.ndarray, q1: int, q2: int, num_qubits: int) -> np.ndarray:
     idx = np.arange(2**num_qubits)
-    mask = ((idx >> q1) & 1) & ((idx >> q2) & 1)
+    bit1 = num_qubits - 1 - int(q1)
+    bit2 = num_qubits - 1 - int(q2)
+    mask = ((idx >> bit1) & 1) & ((idx >> bit2) & 1)
     new_state = state.copy()
     new_state[mask == 1] *= -1.0
     return new_state
@@ -142,7 +144,13 @@ class Exp2Oracle:
     """Deterministic Exp2 oracle with per-circuit caching for tier escalation."""
 
     def __init__(
-        self, base_seed: int, max_m: int, sigma: float, backend: str = "auto"
+        self,
+        base_seed: int,
+        max_m: int,
+        sigma: float,
+        backend: str = "auto",
+        hybrid_min_qubits: int = 7,
+        hybrid_min_m: int = 5000,
     ) -> None:
         if max_m < 2:
             raise ValueError("max_m must be >= 2")
@@ -152,7 +160,15 @@ class Exp2Oracle:
         self.max_m = int(max_m)
         self.sigma = float(sigma)
         self._requested_backend = str(backend)
-        self.backend_name = self._resolve_backend_name(str(backend))
+        self._tensor_backend_available = tc is not None and tf is not None
+        self._backend_mode = self._resolve_backend_mode(str(backend))
+        self.hybrid_min_qubits = int(hybrid_min_qubits)
+        self.hybrid_min_m = int(hybrid_min_m)
+        if self.hybrid_min_qubits < 1:
+            raise ValueError("hybrid_min_qubits must be >= 1")
+        if self.hybrid_min_m < 2:
+            raise ValueError("hybrid_min_m must be >= 2")
+        self.backend_name = self._resolve_initial_backend_name()
         self._tensor_backend_failed = False
 
         self._sample_seed_schedule: dict[int, np.ndarray] = {}
@@ -213,7 +229,12 @@ class Exp2Oracle:
         computed_samples = int(entry["computed_samples"])
         if computed_samples < m_eff:
             seeds = self._sample_seed_schedule[num_qubits][computed_samples:m_eff]
-            probs = self._sample_probabilities_batch(gate_list, num_qubits, seeds)
+            probs = self._sample_probabilities_batch(
+                gate_list=gate_list,
+                num_qubits=num_qubits,
+                seeds=seeds,
+                requested_m=m_eff,
+            )
             if computed_samples == 0:
                 entry["x_samples"] = probs
             else:
@@ -261,22 +282,48 @@ class Exp2Oracle:
             m_eff -= 1
         return m_eff
 
-    def _resolve_backend_name(self, backend: str) -> str:
-        if backend not in {"auto", "numpy", "tensorcircuit"}:
+    def _resolve_backend_mode(self, backend: str) -> str:
+        if backend not in {"auto", "numpy", "tensorcircuit", "hybrid"}:
             raise ValueError(f"Unsupported Exp2 backend: {backend}")
-        if backend == "auto":
-            return "tensorcircuit" if tc is not None and tf is not None else "numpy"
-        if backend == "tensorcircuit" and (tc is None or tf is None):
+        if backend == "tensorcircuit" and not self._tensor_backend_available:
             raise RuntimeError(
                 "tensorcircuit backend requested but tensorcircuit/tensorflow are unavailable"
             )
         return backend
 
+    def _resolve_initial_backend_name(self) -> str:
+        if self._backend_mode == "auto":
+            return "tensorcircuit" if self._tensor_backend_available else "numpy"
+        if self._backend_mode == "hybrid":
+            return "numpy"
+        return self._backend_mode
+
+    def _active_backend_name(self, num_qubits: int, requested_m: int) -> str:
+        if self._backend_mode == "tensorcircuit":
+            return "tensorcircuit"
+        if self._backend_mode == "numpy":
+            return "numpy"
+        if self._tensor_backend_failed or not self._tensor_backend_available:
+            return "numpy"
+        if self._backend_mode == "auto":
+            return "tensorcircuit"
+        if (
+            int(num_qubits) >= self.hybrid_min_qubits
+            and int(requested_m) >= self.hybrid_min_m
+        ):
+            return "tensorcircuit"
+        return "numpy"
+
     def _sample_probabilities_batch(
-        self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
+        self,
+        gate_list: list[dict[str, Any]],
+        num_qubits: int,
+        seeds: np.ndarray,
+        requested_m: int,
     ) -> np.ndarray:
         if len(seeds) == 0:
             return np.empty((0, 2**num_qubits), dtype=np.float64)
+        self.backend_name = self._active_backend_name(num_qubits, requested_m)
         if self.backend_name == "tensorcircuit":
             try:
                 return self._sample_probabilities_batch_tensorcircuit(

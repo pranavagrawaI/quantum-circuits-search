@@ -17,6 +17,8 @@ def _json_stable(value: Any) -> Any:
 
 DEFAULT_GATE_COUNT_MIN = 8
 DEFAULT_GATE_COUNT_MAX = 40
+EXP2_BACKEND_MODES = {"numpy", "tensorcircuit", "hybrid"}
+EXP2_TENSOR_PRECISIONS = {"complex128", "complex64"}
 
 
 @dataclass
@@ -35,6 +37,13 @@ class V0Config:
     margin_floor: float = 0.005
     bootstrap_iters: int = 1000
     gaussian_kernel_sigma: float = 0.01
+    exp2_estimate_backend: str = "numpy"
+    exp2_pair_backend: str = "hybrid"
+    exp2_gold_backend: str = "hybrid"
+    exp2_reaudit_backend: str = "hybrid"
+    exp2_hybrid_min_qubits: int = 7
+    exp2_hybrid_min_m: int = 5000
+    exp2_tensor_precision: str = "complex128"
 
     target_accepted_pairs_total: int = 8000
     max_pair_attempt_factor: int = 5
@@ -79,6 +88,27 @@ class V0Config:
             int(num_qubits): self._normalize_m_tier_list(m_tiers)
             for num_qubits, m_tiers in dict(self.uncertain_retry_m_tiers_by_qubits).items()
         }
+        self.exp2_estimate_backend = self._normalize_exp2_backend_mode(
+            self.exp2_estimate_backend
+        )
+        self.exp2_pair_backend = self._normalize_exp2_backend_mode(
+            self.exp2_pair_backend
+        )
+        self.exp2_gold_backend = self._normalize_exp2_backend_mode(
+            self.exp2_gold_backend
+        )
+        self.exp2_reaudit_backend = self._normalize_exp2_backend_mode(
+            self.exp2_reaudit_backend
+        )
+        self.exp2_tensor_precision = self._normalize_exp2_tensor_precision(
+            self.exp2_tensor_precision
+        )
+        self.exp2_hybrid_min_qubits = int(self.exp2_hybrid_min_qubits)
+        self.exp2_hybrid_min_m = int(self.exp2_hybrid_min_m)
+        if self.exp2_hybrid_min_qubits < 1:
+            raise ValueError("exp2_hybrid_min_qubits must be >= 1")
+        if self.exp2_hybrid_min_m < 2:
+            raise ValueError("exp2_hybrid_min_m must be >= 2")
 
     @property
     def active_qubits(self) -> list[int]:
@@ -174,6 +204,40 @@ class V0Config:
     def uncertain_retry_m_tiers_for(self, num_qubits: int) -> list[int]:
         return list(self.uncertain_retry_m_tiers_by_qubits.get(int(num_qubits), []))
 
+    def exp2_backend_mode_for(self, stage: str) -> str:
+        mapping = {
+            "estimate": self.exp2_estimate_backend,
+            "pairs": self.exp2_pair_backend,
+            "gold": self.exp2_gold_backend,
+            "reaudit": self.exp2_reaudit_backend,
+        }
+        try:
+            return str(mapping[str(stage)])
+        except KeyError as exc:
+            raise ValueError(f"Unsupported Exp2 stage: {stage}") from exc
+
+    def exp2_backend_for(self, stage: str, num_qubits: int, m: int) -> str:
+        mode = self.exp2_backend_mode_for(stage)
+        if mode != "hybrid":
+            return mode
+        if (
+            int(num_qubits) >= int(self.exp2_hybrid_min_qubits)
+            and int(m) >= int(self.exp2_hybrid_min_m)
+        ):
+            return "tensorcircuit"
+        return "numpy"
+
+    def exp2_backend_policy_for(self, stage: str) -> dict[str, int | str]:
+        mode = self.exp2_backend_mode_for(stage)
+        policy: dict[str, int | str] = {
+            "mode": mode,
+            "tensor_precision": self.exp2_tensor_precision,
+        }
+        if mode == "hybrid":
+            policy["tensorcircuit_min_qubits"] = int(self.exp2_hybrid_min_qubits)
+            policy["tensorcircuit_min_m"] = int(self.exp2_hybrid_min_m)
+        return policy
+
     def to_dict(self) -> dict[str, Any]:
         return _json_stable(dataclasses.asdict(self))
 
@@ -194,3 +258,17 @@ class V0Config:
     @staticmethod
     def _normalize_m_tier_list(m_tiers: list[int]) -> list[int]:
         return sorted({int(m) for m in list(m_tiers)})
+
+    @staticmethod
+    def _normalize_exp2_backend_mode(mode: str) -> str:
+        normalized = str(mode).strip().lower()
+        if normalized not in EXP2_BACKEND_MODES:
+            raise ValueError(f"Unsupported Exp2 backend mode: {mode}")
+        return normalized
+
+    @staticmethod
+    def _normalize_exp2_tensor_precision(precision: str) -> str:
+        normalized = str(precision).strip().lower()
+        if normalized not in EXP2_TENSOR_PRECISIONS:
+            raise ValueError(f"Unsupported Exp2 tensor precision: {precision}")
+        return normalized

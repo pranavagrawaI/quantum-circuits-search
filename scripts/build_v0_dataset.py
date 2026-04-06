@@ -52,9 +52,9 @@ def parse_args() -> argparse.Namespace:
         help="Optional JSON file for V0Config overrides",
     )
     parser.add_argument(
-        "--artifact-root", type=str, default="artifacts/v0_exp2_ranking"
+        "--artifact-root", type=str, default=""
     )
-    parser.add_argument("--global-seed", type=int, default=20260307)
+    parser.add_argument("--global-seed", type=int, default=None)
     parser.add_argument(
         "--include-qubit-8", action="store_true", help="Enable qubit-8 for generation"
     )
@@ -67,8 +67,10 @@ def build_config(args: argparse.Namespace) -> V0Config:
     else:
         cfg = V0Config()
 
-    cfg.artifact_root = args.artifact_root
-    cfg.global_seed = int(args.global_seed)
+    if args.artifact_root:
+        cfg.artifact_root = str(args.artifact_root)
+    if args.global_seed is not None:
+        cfg.global_seed = int(args.global_seed)
     if args.include_qubit_8:
         cfg.include_qubit_8 = True
     return cfg

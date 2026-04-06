@@ -62,6 +62,12 @@ Hard-mode per-qubit policy overrides still flow through `--config-json`. Example
 ```json
 {
   "artifact_root": "artifacts/v0.1_hard",
+  "exp2_estimate_backend": "numpy",
+  "exp2_pair_backend": "hybrid",
+  "exp2_gold_backend": "hybrid",
+  "exp2_reaudit_backend": "hybrid",
+  "exp2_hybrid_min_qubits": 7,
+  "exp2_hybrid_min_m": 5000,
   "window_tiers_by_qubits": {
     "4": [[2, 2], [2, 3], [3, 2], [3, 3]],
     "5": [[2, 2], [2, 3], [3, 2], [3, 3]]
@@ -80,6 +86,9 @@ Hard-mode per-qubit policy overrides still flow through `--config-json`. Example
 ```bash
 python scripts/build_v0_dataset.py run-all --config-json hard_mode.json
 ```
+
+The pipeline does not use `auto` backend selection. Use explicit `numpy`,
+`tensorcircuit`, or `hybrid` stage policies instead.
 
 Benchmark Exp2 backends:
 

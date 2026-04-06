@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
+from scripts.build_v0_dataset import build_config
 import v0_dataset.exp2 as exp2_module
 from v0_dataset.circuit import (
     assign_gate_layers,
@@ -115,9 +117,29 @@ class BatchTrackingExp2Oracle(Exp2Oracle):
         super().__init__(*args, **kwargs)
         self.batch_sizes: list[int] = []
 
-    def _sample_probabilities_batch(self, gate_list, num_qubits, seeds):
+    def _sample_probabilities_batch(self, gate_list, num_qubits, seeds, requested_m):
         self.batch_sizes.append(int(len(seeds)))
-        return super()._sample_probabilities_batch(gate_list, num_qubits, seeds)
+        return super()._sample_probabilities_batch(
+            gate_list, num_qubits, seeds, requested_m
+        )
+
+
+class HybridTrackingExp2Oracle(Exp2Oracle):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.tensor_batches: list[int] = []
+
+    def _sample_probabilities_batch_tensorcircuit(self, gate_list, num_qubits, seeds):
+        self.tensor_batches.append(int(len(seeds)))
+        return np.stack(
+            [
+                exp2_module._sample_probabilities_for_seed(
+                    gate_list, num_qubits, int(seed)
+                )
+                for seed in seeds
+            ],
+            axis=0,
+        )
 
 
 class V0DatasetTests(unittest.TestCase):
@@ -345,6 +367,8 @@ class V0DatasetTests(unittest.TestCase):
             window_tiers_by_qubits={5: [(2, 3)]},
             window_gate_fraction_cap_by_qubits={5: 0.3},
             uncertain_retry_m_tiers_by_qubits={5: [5000, 2000, 5000]},
+            exp2_pair_backend="hybrid",
+            exp2_gold_backend="tensorcircuit",
         )
         self.assertEqual(cfg.window_tiers_for(4), [(2, 2)])
         self.assertEqual(cfg.window_tiers_for(5), [(2, 3)])
@@ -352,6 +376,20 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(cfg.window_gate_fraction_cap_for(5), 0.3)
         self.assertEqual(cfg.uncertain_retry_m_tiers_for(4), [])
         self.assertEqual(cfg.uncertain_retry_m_tiers_for(5), [2000, 5000])
+        self.assertEqual(cfg.exp2_backend_mode_for("estimate"), "numpy")
+        self.assertEqual(cfg.exp2_backend_mode_for("pairs"), "hybrid")
+        self.assertEqual(cfg.exp2_backend_mode_for("gold"), "tensorcircuit")
+        self.assertEqual(cfg.exp2_backend_for("pairs", 6, 5000), "numpy")
+        self.assertEqual(cfg.exp2_backend_for("pairs", 7, 1000), "numpy")
+        self.assertEqual(cfg.exp2_backend_for("pairs", 7, 5000), "tensorcircuit")
+        self.assertEqual(
+            cfg.exp2_backend_policy_for("pairs"),
+            {
+                "mode": "hybrid",
+                "tensorcircuit_min_qubits": 7,
+                "tensorcircuit_min_m": 5000,
+            },
+        )
         self.assertEqual(cfg.max_compare_m, 5000)
         self.assertEqual(V0Config().gate_count_range_for(4), (10, 29))
         self.assertEqual(V0Config().gate_count_range_for(5), (15, 34))
@@ -369,6 +407,44 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(loaded.window_tiers_for(5), [(2, 3)])
         self.assertEqual(loaded.window_gate_fraction_cap_for(5), 0.3)
         self.assertEqual(loaded.uncertain_retry_m_tiers_for(5), [2000, 5000])
+        self.assertEqual(loaded.exp2_backend_mode_for("pairs"), "hybrid")
+
+    def test_config_rejects_non_explicit_exp2_backend_modes(self):
+        with self.assertRaises(ValueError):
+            V0Config(exp2_pair_backend="auto")
+
+    def test_build_config_preserves_json_overrides_unless_cli_explicit(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "cfg.json"
+            V0Config(
+                artifact_root=str(Path(td) / "json_artifacts"),
+                global_seed=123,
+                qubits=[7],
+            ).to_json(config_path)
+
+            cfg = build_config(
+                Namespace(
+                    config_json=str(config_path),
+                    artifact_root="",
+                    global_seed=None,
+                    include_qubit_8=False,
+                )
+            )
+            self.assertEqual(cfg.artifact_root, str(Path(td) / "json_artifacts"))
+            self.assertEqual(cfg.global_seed, 123)
+            self.assertEqual(cfg.qubits, [7])
+
+            overridden = build_config(
+                Namespace(
+                    config_json=str(config_path),
+                    artifact_root=str(Path(td) / "cli_artifacts"),
+                    global_seed=456,
+                    include_qubit_8=True,
+                )
+            )
+            self.assertEqual(overridden.artifact_root, str(Path(td) / "cli_artifacts"))
+            self.assertEqual(overridden.global_seed, 456)
+            self.assertTrue(overridden.include_qubit_8)
 
     def test_build_group_artifacts_uses_per_qubit_window_policy(self):
         row = {
@@ -496,7 +572,8 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(oracle.estimate_calls, [20, 20])
 
     def test_exp2_oracle_auto_falls_back_to_numpy_when_tensor_backend_missing(self):
-        oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01)
+        with patch.object(exp2_module, "tc", None), patch.object(exp2_module, "tf", None):
+            oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01)
         self.assertEqual(oracle.backend_name, "numpy")
 
     def test_exp2_batch_sampling_matches_sequential_reference_on_q4(self):
@@ -542,6 +619,47 @@ class V0DatasetTests(unittest.TestCase):
 
         self.assertEqual(oracle.batch_sizes, [20, 20])
 
+    def test_exp2_hybrid_backend_switches_on_requested_tier(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [6], "parametric": True},
+        ]
+        numpy_batches: list[int] = []
+        original_numpy = exp2_module._sample_probabilities_for_seeds_numpy
+
+        def record_numpy(gates, qubits, seeds):
+            numpy_batches.append(int(len(seeds)))
+            return original_numpy(gates, qubits, seeds)
+
+        with (
+            patch.object(exp2_module, "tc", object()),
+            patch.object(exp2_module, "tf", object()),
+            patch.object(
+                exp2_module,
+                "_sample_probabilities_for_seeds_numpy",
+                side_effect=record_numpy,
+            ),
+        ):
+            oracle = HybridTrackingExp2Oracle(
+                base_seed=31,
+                max_m=40,
+                sigma=0.01,
+                backend="hybrid",
+                hybrid_min_qubits=7,
+                hybrid_min_m=40,
+            )
+
+            oracle.get_h_terms("hybrid_switch", gate_list, 7, 20)
+            oracle.get_h_terms("hybrid_switch", gate_list, 7, 40)
+
+        self.assertEqual(numpy_batches, [20])
+        self.assertEqual(oracle.tensor_batches, [20])
+
     @unittest.skipUnless(
         exp2_module.tc is not None and exp2_module.tf is not None,
         "tensorcircuit/tensorflow not installed",
@@ -581,6 +699,98 @@ class V0DatasetTests(unittest.TestCase):
 
         h_np = oracle_np.get_h_terms("q4_tc_ref", gate_list, 4, 20)
         h_tc = oracle_tc.get_h_terms("q4_tc_ref", gate_list, 4, 20)
+
+        np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None and exp2_module.tf is not None,
+        "tensorcircuit/tensorflow not installed",
+    )
+    def test_exp2_tensorcircuit_matches_numpy_reference_on_q6(self):
+        gate_list = [
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+        ]
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_tc = Exp2Oracle(
+            base_seed=29, max_m=20, sigma=0.01, backend="tensorcircuit"
+        )
+
+        h_np = oracle_np.get_h_terms("q6_tc_ref", gate_list, 6, 20)
+        h_tc = oracle_tc.get_h_terms("q6_tc_ref", gate_list, 6, 20)
+
+        np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None and exp2_module.tf is not None,
+        "tensorcircuit/tensorflow not installed",
+    )
+    def test_exp2_tensorcircuit_matches_numpy_reference_on_q7(self):
+        gate_list = [
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "CZ", "act_on": [5, 6], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [5, 6], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [6], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [6], "parametric": True},
+        ]
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_tc = Exp2Oracle(
+            base_seed=29, max_m=20, sigma=0.01, backend="tensorcircuit"
+        )
+
+        h_np = oracle_np.get_h_terms("q7_tc_ref", gate_list, 7, 20)
+        h_tc = oracle_tc.get_h_terms("q7_tc_ref", gate_list, 7, 20)
 
         np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
 
@@ -646,6 +856,14 @@ class V0DatasetTests(unittest.TestCase):
             self.assertIn("retry_attempts_by_group", build_pairs_stage)
             self.assertIn("retry_accepted_by_group", build_pairs_stage)
             self.assertIn("retry_exhausted_by_group", build_pairs_stage)
+            self.assertEqual(
+                build_pairs_stage["exp2_backend_policy"],
+                {
+                    "mode": "hybrid",
+                    "tensorcircuit_min_qubits": 7,
+                    "tensorcircuit_min_m": 5000,
+                },
+            )
             self.assertIn("seed_derivation", manifest)
 
     def test_split_rerun_preserves_parent_split_for_derived_circuits(self):
@@ -701,6 +919,24 @@ class V0DatasetTests(unittest.TestCase):
             self.assertIn("Retry exhausted", re_audit_report)
             self.assertIn("retry_attempts", audit_payload)
             self.assertIn("report_path", audit_payload)
+
+            manifest = load_manifest(cfg.manifest_path)
+            self.assertEqual(
+                manifest["stages"]["gold-audit"]["exp2_backend_policy"],
+                {
+                    "mode": "hybrid",
+                    "tensorcircuit_min_qubits": 7,
+                    "tensorcircuit_min_m": 5000,
+                },
+            )
+            self.assertEqual(
+                manifest["stages"]["re-audit"]["exp2_backend_policy"],
+                {
+                    "mode": "hybrid",
+                    "tensorcircuit_min_qubits": 7,
+                    "tensorcircuit_min_m": 5000,
+                },
+            )
 
 
 if __name__ == "__main__":

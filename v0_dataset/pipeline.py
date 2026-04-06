@@ -37,6 +37,19 @@ def _log(message: str) -> None:
     print(f"[v0_dataset] {message}", flush=True)
 
 
+def _make_exp2_oracle(
+    cfg: V0Config, stage: str, base_seed: int, max_m: int
+) -> Exp2Oracle:
+    return Exp2Oracle(
+        base_seed=base_seed,
+        max_m=max_m,
+        sigma=cfg.gaussian_kernel_sigma,
+        backend=cfg.exp2_backend_mode_for(stage),
+        hybrid_min_qubits=cfg.exp2_hybrid_min_qubits,
+        hybrid_min_m=cfg.exp2_hybrid_min_m,
+    )
+
+
 def _ensure_manifest_initialized(cfg: V0Config) -> None:
     manifest = load_manifest(cfg.manifest_path)
     payload: dict[str, Any] = {}
@@ -113,10 +126,11 @@ def _estimate_exp2_for_indices(
 ) -> pd.DataFrame:
     circuits = circuits.copy()
     max_m = max(cfg.m_tiers)
-    oracle = Exp2Oracle(
+    oracle = _make_exp2_oracle(
+        cfg=cfg,
+        stage="estimate",
         base_seed=cfg.stage_seed("estimate"),
         max_m=max_m,
-        sigma=cfg.gaussian_kernel_sigma,
     )
 
     for m in cfg.m_tiers:
@@ -280,14 +294,18 @@ def run_generate_circuits(cfg: V0Config) -> pd.DataFrame:
 
 def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
     _ensure_manifest_initialized(cfg)
-    _log(f"estimate-exp2: loading circuits from {cfg.circuits_path}")
+    _log(
+        "estimate-exp2: loading circuits from "
+        f"{cfg.circuits_path} with backend_policy={cfg.exp2_backend_policy_for('estimate')}"
+    )
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     circuits = _estimate_exp2_for_indices(circuits, cfg=cfg, progress_label="estimate-exp2")
     max_m = max(cfg.m_tiers)
-    oracle = Exp2Oracle(
+    oracle = _make_exp2_oracle(
+        cfg=cfg,
+        stage="estimate",
         base_seed=cfg.stage_seed("estimate"),
         max_m=max_m,
-        sigma=cfg.gaussian_kernel_sigma,
     )
     write_parquet(circuits, cfg.circuits_path)
 
@@ -304,6 +322,7 @@ def run_estimate_exp2(cfg: V0Config) -> pd.DataFrame:
                     "completed_at": _utc_now(),
                     "m_tiers": list(cfg.m_tiers),
                     "gaussian_kernel_sigma": cfg.gaussian_kernel_sigma,
+                    "exp2_backend_policy": cfg.exp2_backend_policy_for("estimate"),
                     "seed_schedule": per_qubit_schedule,
                 }
             }
@@ -468,7 +487,10 @@ def _pair_targets_by_group(
 
 def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     _ensure_manifest_initialized(cfg)
-    _log("build-pairs: loading circuits and preparing split-local ranking/equivalence generation")
+    _log(
+        "build-pairs: loading circuits and preparing split-local ranking/equivalence generation "
+        f"with backend_policy={cfg.exp2_backend_policy_for('pairs')}"
+    )
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if "split" not in circuits.columns or (circuits["split"] == "").all():
         raise RuntimeError(
@@ -480,10 +502,11 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     seen_signatures = _seed_signatures_by_qubit(circuits)
     existing_ids = set(circuits["circuit_id"].astype(str).tolist())
 
-    oracle = Exp2Oracle(
+    oracle = _make_exp2_oracle(
+        cfg=cfg,
+        stage="pairs",
         base_seed=cfg.stage_seed("pairs"),
         max_m=cfg.max_compare_m,
-        sigma=cfg.gaussian_kernel_sigma,
     )
 
     ranking_pair_rows: list[dict[str, Any]] = []
@@ -637,6 +660,7 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                     "underfill_by_group": per_group_underfill,
                     "total_underfill": int(total_underfill),
                     "target_accepted_pairs_total": cfg.target_accepted_pairs_total,
+                    "exp2_backend_policy": cfg.exp2_backend_policy_for("pairs"),
                 }
             }
         },
@@ -690,17 +714,21 @@ def _pairwise_rank_agreement(
 
 def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
     _ensure_manifest_initialized(cfg)
-    _log("gold-audit: starting ranking-only stability audit")
+    _log(
+        "gold-audit: starting ranking-only stability audit "
+        f"with backend_policy={cfg.exp2_backend_policy_for('gold')}"
+    )
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     if circuits.empty:
         raise RuntimeError("circuits.parquet is empty")
 
     max_tier = max(cfg.m_tiers)
     gold = _select_gold_subset(circuits, cfg)
-    oracle = Exp2Oracle(
+    oracle = _make_exp2_oracle(
+        cfg=cfg,
+        stage="gold",
         base_seed=cfg.stage_seed("gold"),
         max_m=cfg.gold_m,
-        sigma=cfg.gaussian_kernel_sigma,
     )
 
     rows = []
@@ -865,6 +893,7 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                     "tier_accept_counts_by_group": tier_accept_counts_by_group,
                     "underfill_by_group": underfill_by_group,
                     "total_underfill": total_underfill,
+                    "exp2_backend_policy": cfg.exp2_backend_policy_for("gold"),
                     "seed_schedule": gold_seed_schedule,
                 }
             }
@@ -1153,16 +1182,20 @@ def run_all(cfg: V0Config) -> None:
 
 def run_re_audit(cfg: V0Config) -> dict[str, Any]:
     _ensure_manifest_initialized(cfg)
-    _log("re-audit: reevaluating frozen ranking pairs without mutating pair rows")
+    _log(
+        "re-audit: reevaluating frozen ranking pairs without mutating pair rows "
+        f"with backend_policy={cfg.exp2_backend_policy_for('reaudit')}"
+    )
     circuits = _ensure_circuit_defaults(read_parquet(cfg.circuits_path))
     ranking_pairs = read_parquet(cfg.ranking_pairs_path)
     if ranking_pairs.empty:
         raise RuntimeError("ranking_pairs.parquet is empty")
 
-    oracle = Exp2Oracle(
+    oracle = _make_exp2_oracle(
+        cfg=cfg,
+        stage="reaudit",
         base_seed=cfg.stage_seed("pairs"),
         max_m=cfg.max_compare_m,
-        sigma=cfg.gaussian_kernel_sigma,
     )
     by_id = {
         str(row["circuit_id"]): row
@@ -1283,6 +1316,7 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         "retry_attempts_by_group": retry_attempts_by_group,
         "retry_accepted_by_group": retry_accepted_by_group,
         "retry_exhausted_by_group": retry_exhausted_by_group,
+        "exp2_backend_policy": cfg.exp2_backend_policy_for("reaudit"),
         "report_path": str(cfg.re_audit_report_path),
     }
     update_manifest(cfg.manifest_path, {"stages": {"re-audit": payload}})

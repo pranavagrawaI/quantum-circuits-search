@@ -1,0 +1,16 @@
+{
+  "artifact_root": "artifacts/v0_q7_retry_probe",
+  "qubits": [7],
+  "circuits_per_qubit": 50,
+  "target_accepted_pairs_total": 1200,
+  "gold_subset_size": 24,
+  "exp2_estimate_backend": "numpy",
+  "exp2_pair_backend": "hybrid",
+  "exp2_gold_backend": "hybrid",
+  "exp2_reaudit_backend": "hybrid",
+  "exp2_hybrid_min_qubits": 7,
+  "exp2_hybrid_min_m": 5000,
+  "uncertain_retry_m_tiers_by_qubits": {
+    "7": [5000]
+  }
+}
