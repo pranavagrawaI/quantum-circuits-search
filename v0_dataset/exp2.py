@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -140,6 +141,80 @@ class Exp2Estimate:
     seed: int
 
 
+@dataclass(frozen=True)
+class TensorFlowGpuProbe:
+    available: bool
+    reason: str
+    visible_gpus: tuple[str, ...]
+    selected_device: str
+
+
+_TENSORFLOW_GPU_PROBE_CACHE: TensorFlowGpuProbe | None = None
+
+
+def _probe_tensorflow_gpu() -> TensorFlowGpuProbe:
+    if tc is None or tf is None:
+        return TensorFlowGpuProbe(
+            available=False,
+            reason="tensorcircuit/tensorflow unavailable",
+            visible_gpus=(),
+            selected_device="",
+        )
+
+    try:
+        devices = tf.config.list_physical_devices("GPU")
+    except Exception as exc:
+        return TensorFlowGpuProbe(
+            available=False,
+            reason=f"failed to list GPUs: {exc}",
+            visible_gpus=(),
+            selected_device="",
+        )
+
+    visible_gpus = tuple(str(device) for device in devices)
+    if not visible_gpus:
+        return TensorFlowGpuProbe(
+            available=False,
+            reason="no visible GPUs",
+            visible_gpus=(),
+            selected_device="",
+        )
+
+    try:
+        with tf.device("/GPU:0"):
+            tensor = tf.identity(tf.constant([1.0], dtype=tf.float32))
+        selected_device = str(getattr(tensor, "device", ""))
+    except Exception as exc:
+        return TensorFlowGpuProbe(
+            available=False,
+            reason=f"GPU probe op failed: {exc}",
+            visible_gpus=visible_gpus,
+            selected_device="",
+        )
+
+    if "GPU" not in selected_device.upper():
+        return TensorFlowGpuProbe(
+            available=False,
+            reason="probe op did not execute on GPU",
+            visible_gpus=visible_gpus,
+            selected_device=selected_device,
+        )
+
+    return TensorFlowGpuProbe(
+        available=True,
+        reason="ok",
+        visible_gpus=visible_gpus,
+        selected_device=selected_device,
+    )
+
+
+def get_tensorflow_gpu_probe(force_refresh: bool = False) -> TensorFlowGpuProbe:
+    global _TENSORFLOW_GPU_PROBE_CACHE
+    if force_refresh or _TENSORFLOW_GPU_PROBE_CACHE is None:
+        _TENSORFLOW_GPU_PROBE_CACHE = _probe_tensorflow_gpu()
+    return _TENSORFLOW_GPU_PROBE_CACHE
+
+
 class Exp2Oracle:
     """Deterministic Exp2 oracle with per-circuit caching for tier escalation."""
 
@@ -151,6 +226,8 @@ class Exp2Oracle:
         backend: str = "auto",
         hybrid_min_qubits: int = 7,
         hybrid_min_m: int = 5000,
+        collect_diagnostics: bool = False,
+        tensorcircuit_dtype: str = "complex128",
     ) -> None:
         if max_m < 2:
             raise ValueError("max_m must be >= 2")
@@ -160,7 +237,20 @@ class Exp2Oracle:
         self.max_m = int(max_m)
         self.sigma = float(sigma)
         self._requested_backend = str(backend)
-        self._tensor_backend_available = tc is not None and tf is not None
+        self.collect_diagnostics = bool(collect_diagnostics)
+        self.tensorcircuit_dtype = self._normalize_tensorcircuit_dtype(
+            tensorcircuit_dtype
+        )
+        if self._requested_backend == "numpy":
+            self._tensor_gpu_probe = TensorFlowGpuProbe(
+                available=False,
+                reason="tensor backend not requested",
+                visible_gpus=(),
+                selected_device="",
+            )
+        else:
+            self._tensor_gpu_probe = get_tensorflow_gpu_probe()
+        self._tensor_backend_available = bool(self._tensor_gpu_probe.available)
         self._backend_mode = self._resolve_backend_mode(str(backend))
         self.hybrid_min_qubits = int(hybrid_min_qubits)
         self.hybrid_min_m = int(hybrid_min_m)
@@ -177,6 +267,23 @@ class Exp2Oracle:
         self._compiled_probability_runners: dict[
             tuple[int, tuple[tuple[str, tuple[int, ...]], ...]], Any
         ] = {}
+        self._diagnostics: dict[str, Any] = {
+            "backend_requested": self._requested_backend,
+            "backend_selected": self.backend_name,
+            "tensor_probe_available": bool(self._tensor_gpu_probe.available),
+            "tensor_probe_reason": str(self._tensor_gpu_probe.reason),
+            "visible_gpus": list(self._tensor_gpu_probe.visible_gpus),
+            "selected_device": str(self._tensor_gpu_probe.selected_device),
+            "tensorcircuit_dtype": self.tensorcircuit_dtype,
+            "tensor_runner_build_count": 0,
+            "tensor_runner_cache_hits": 0,
+            "tensor_runner_build_seconds": 0.0,
+            "parameter_batch_seconds": 0.0,
+            "tensor_execute_seconds": 0.0,
+            "numpy_execute_seconds": 0.0,
+            "fallback_to_numpy_count": 0,
+            "last_tensor_device": "",
+        }
 
     def seed_schedule(self, num_qubits: int, m: int) -> list[int]:
         m_eff = self._normalize_m(m)
@@ -258,6 +365,12 @@ class Exp2Oracle:
 
         return np.array(entry["h_terms"][:needed_blocks], dtype=np.float64, copy=False)
 
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        out = dict(self._diagnostics)
+        out["backend_selected"] = self.backend_name
+        out["visible_gpus"] = list(out["visible_gpus"])
+        return out
+
     def _ensure_qubit_init(self, num_qubits: int) -> None:
         if num_qubits in self._sample_seed_schedule:
             return
@@ -287,7 +400,8 @@ class Exp2Oracle:
             raise ValueError(f"Unsupported Exp2 backend: {backend}")
         if backend == "tensorcircuit" and not self._tensor_backend_available:
             raise RuntimeError(
-                "tensorcircuit backend requested but tensorcircuit/tensorflow are unavailable"
+                "tensorcircuit backend requested but GPU probe failed: "
+                f"{self._tensor_gpu_probe.reason}"
             )
         return backend
 
@@ -314,6 +428,19 @@ class Exp2Oracle:
             return "tensorcircuit"
         return "numpy"
 
+    @staticmethod
+    def _normalize_tensorcircuit_dtype(dtype_name: str) -> str:
+        normalized = str(dtype_name).strip().lower()
+        if normalized not in {"complex128", "complex64"}:
+            raise ValueError(f"Unsupported TensorCircuit dtype: {dtype_name}")
+        return normalized
+
+    def _diag_add(self, key: str, value: float | int) -> None:
+        self._diagnostics[key] = self._diagnostics.get(key, 0) + value
+
+    def _diag_set(self, key: str, value: Any) -> None:
+        self._diagnostics[key] = value
+
     def _sample_probabilities_batch(
         self,
         gate_list: list[dict[str, Any]],
@@ -324,6 +451,7 @@ class Exp2Oracle:
         if len(seeds) == 0:
             return np.empty((0, 2**num_qubits), dtype=np.float64)
         self.backend_name = self._active_backend_name(num_qubits, requested_m)
+        self._diag_set("backend_selected", self.backend_name)
         if self.backend_name == "tensorcircuit":
             try:
                 return self._sample_probabilities_batch_tensorcircuit(
@@ -334,36 +462,60 @@ class Exp2Oracle:
                     raise
                 self.backend_name = "numpy"
                 self._tensor_backend_failed = True
-        return _sample_probabilities_for_seeds_numpy(gate_list, num_qubits, seeds)
+                self._diag_add("fallback_to_numpy_count", 1)
+                self._diag_set("backend_selected", self.backend_name)
+        start = time.perf_counter() if self.collect_diagnostics else None
+        probs = _sample_probabilities_for_seeds_numpy(gate_list, num_qubits, seeds)
+        if start is not None:
+            self._diag_add("numpy_execute_seconds", time.perf_counter() - start)
+        return probs
 
     def _sample_parameter_batch(
         self, gate_list: list[dict[str, Any]], seeds: np.ndarray
     ) -> np.ndarray:
+        start = time.perf_counter() if self.collect_diagnostics else None
         param_count = 3 * sum(1 for gate in gate_list if gate["name"] == "U3")
         if param_count == 0:
-            return np.empty((len(seeds), 0), dtype=np.float64)
+            out = np.empty((len(seeds), 0), dtype=np.float64)
+            if start is not None:
+                self._diag_add("parameter_batch_seconds", time.perf_counter() - start)
+            return out
 
         out = np.empty((len(seeds), param_count), dtype=np.float64)
         for idx, seed in enumerate(seeds):
             rng = np.random.default_rng(int(seed))
             out[idx] = rng.uniform(-2.0 * np.pi, 2.0 * np.pi, size=param_count)
+        if start is not None:
+            self._diag_add("parameter_batch_seconds", time.perf_counter() - start)
         return out
 
     def _sample_probabilities_batch_tensorcircuit(
         self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
     ) -> np.ndarray:
         tc.set_backend("tensorflow")
-        tc.set_dtype("complex128")
+        tc.set_dtype(self.tensorcircuit_dtype)
 
         signature = (int(num_qubits), _circuit_signature(gate_list))
         runner = self._compiled_probability_runners.get(signature)
         if runner is None:
+            build_start = time.perf_counter() if self.collect_diagnostics else None
             runner = self._build_tensorcircuit_runner(gate_list, num_qubits)
+            if build_start is not None:
+                self._diag_add(
+                    "tensor_runner_build_seconds", time.perf_counter() - build_start
+                )
+            self._diag_add("tensor_runner_build_count", 1)
             self._compiled_probability_runners[signature] = runner
+        else:
+            self._diag_add("tensor_runner_cache_hits", 1)
 
         params = self._sample_parameter_batch(gate_list, seeds)
         param_batch = tf.convert_to_tensor(params, dtype=getattr(tf, tc.rdtypestr))
+        exec_start = time.perf_counter() if self.collect_diagnostics else None
         probs = runner(param_batch)
+        if exec_start is not None:
+            self._diag_add("tensor_execute_seconds", time.perf_counter() - exec_start)
+        self._diag_set("last_tensor_device", str(getattr(probs, "device", "")))
         return np.array(probs, dtype=np.float64)
 
     def _build_tensorcircuit_runner(

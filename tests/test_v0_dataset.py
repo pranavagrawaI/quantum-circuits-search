@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+import scripts.benchmark_exp2_backend as benchmark_module
 from scripts.build_v0_dataset import build_config
 import v0_dataset.exp2 as exp2_module
 from v0_dataset.circuit import (
@@ -20,7 +21,7 @@ from v0_dataset.circuit import (
     validate_circuit,
 )
 from v0_dataset.config import V0Config
-from v0_dataset.exp2 import Exp2Oracle
+from v0_dataset.exp2 import Exp2Oracle, TensorFlowGpuProbe
 from v0_dataset.io import load_manifest, read_parquet
 from v0_dataset.pairs import (
     adjacent_commuting_candidates,
@@ -142,7 +143,171 @@ class HybridTrackingExp2Oracle(Exp2Oracle):
         )
 
 
+class FakeTensor:
+    def __init__(self, device: str) -> None:
+        self.device = device
+
+
+class FakeDeviceContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeTensorFlowProbe:
+    float32 = "float32"
+
+    def __init__(self, visible_gpus: list[str], probe_device: str) -> None:
+        self._visible_gpus = list(visible_gpus)
+        self._probe_device = str(probe_device)
+
+    class _Config:
+        def __init__(self, visible_gpus: list[str]) -> None:
+            self._visible_gpus = visible_gpus
+
+        def list_physical_devices(self, device_type: str):
+            if str(device_type) == "GPU":
+                return list(self._visible_gpus)
+            return []
+
+    @property
+    def config(self):
+        return FakeTensorFlowProbe._Config(self._visible_gpus)
+
+    def device(self, _name: str):
+        return FakeDeviceContext()
+
+    def constant(self, _value, dtype=None):
+        return FakeTensor(self._probe_device)
+
+    def identity(self, tensor):
+        return tensor
+
+
+class FakeTensorFlowProbeError(FakeTensorFlowProbe):
+    def constant(self, _value, dtype=None):
+        raise RuntimeError("probe failed")
+
+
+class FakeTensorCircuitRuntime:
+    rdtypestr = "float64"
+
+    def __init__(self) -> None:
+        self.dtype_calls: list[str] = []
+        self.backend = self
+
+    def set_backend(self, _name: str) -> None:
+        return None
+
+    def set_dtype(self, dtype_name: str) -> None:
+        self.dtype_calls.append(str(dtype_name))
+
+    def vmap(self, fn, vectorized_argnums=0):
+        def runner(params):
+            return fn(params[0]) if len(params) else fn(params)
+
+        return runner
+
+
+class FakeTensorFlowRuntime:
+    float64 = np.float64
+
+    class TensorSpec:
+        def __init__(self, shape, dtype) -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+    @staticmethod
+    def function(fn, input_signature=None, reduce_retracing=False):
+        return fn
+
+    @staticmethod
+    def map_fn(fn, elems, fn_output_signature=None, parallel_iterations=None):
+        outputs = [fn(elem) for elem in elems]
+        return np.stack(outputs, axis=0)
+
+    def convert_to_tensor(self, value, dtype=None):
+        return np.array(value, dtype=dtype)
+
+    def cast(self, value, dtype=None):
+        return np.array(value, dtype=dtype)
+
+    class math:
+        @staticmethod
+        def real(value):
+            return np.real(value)
+
+
+class FakeTensorFlowNoTracingRuntime(FakeTensorFlowRuntime):
+    @staticmethod
+    def function(fn, input_signature=None, reduce_retracing=False):
+        raise AssertionError("tf.function should not be used in the tensor runner")
+
+    @staticmethod
+    def map_fn(fn, elems, fn_output_signature=None, parallel_iterations=None):
+        raise AssertionError("tf.map_fn should not be used in the tensor runner")
+
+
+class BenchmarkOracleStub:
+    instances: list["BenchmarkOracleStub"] = []
+
+    def __init__(
+        self,
+        base_seed,
+        max_m,
+        sigma,
+        backend,
+        collect_diagnostics=False,
+        tensorcircuit_dtype="complex128",
+    ) -> None:
+        self.base_seed = int(base_seed)
+        self.max_m = int(max_m)
+        self.sigma = float(sigma)
+        self.backend_name = str(backend)
+        self.collect_diagnostics = bool(collect_diagnostics)
+        self.tensorcircuit_dtype = str(tensorcircuit_dtype)
+        self._cache: dict[tuple[str, int], dict[str, object]] = {}
+        self.calls: list[tuple[str, int, int]] = []
+        BenchmarkOracleStub.instances.append(self)
+
+    def get_h_terms(self, circuit_id, gate_list, num_qubits, m):
+        self.calls.append((str(circuit_id), int(num_qubits), int(m)))
+        self._cache[(str(circuit_id), int(num_qubits))] = {"seen": True}
+        return np.array([0.25] * (int(m) // 2), dtype=float)
+
+    def diagnostics_snapshot(self):
+        build_count = len(
+            {
+                call[0].rsplit("::", 1)[0]
+                for call in self.calls
+            }
+        )
+        return {
+            "backend_requested": self.backend_name,
+            "backend_selected": self.backend_name,
+            "tensor_probe_available": True,
+            "tensor_probe_reason": "ok",
+            "visible_gpus": ["/physical_device:GPU:0"],
+            "selected_device": "/device:GPU:0",
+            "tensorcircuit_dtype": self.tensorcircuit_dtype,
+            "tensor_runner_build_count": build_count,
+            "tensor_runner_cache_hits": max(0, len(self.calls) - build_count),
+            "tensor_runner_build_seconds": 0.25,
+            "parameter_batch_seconds": 0.5,
+            "tensor_execute_seconds": 0.75,
+            "numpy_execute_seconds": 0.0,
+            "fallback_to_numpy_count": 0,
+            "last_tensor_device": "/device:GPU:0",
+        }
+
+
 class V0DatasetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        exp2_module._TENSORFLOW_GPU_PROBE_CACHE = None
+        BenchmarkOracleStub.instances = []
+
     def _pipeline_cfg(self, td: str) -> V0Config:
         return V0Config(
             artifact_root=str(Path(td) / "artifacts"),
@@ -386,6 +551,7 @@ class V0DatasetTests(unittest.TestCase):
             cfg.exp2_backend_policy_for("pairs"),
             {
                 "mode": "hybrid",
+                "tensor_precision": "complex128",
                 "tensorcircuit_min_qubits": 7,
                 "tensorcircuit_min_m": 5000,
             },
@@ -573,8 +739,263 @@ class V0DatasetTests(unittest.TestCase):
 
     def test_exp2_oracle_auto_falls_back_to_numpy_when_tensor_backend_missing(self):
         with patch.object(exp2_module, "tc", None), patch.object(exp2_module, "tf", None):
+            exp2_module._TENSORFLOW_GPU_PROBE_CACHE = None
             oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01)
         self.assertEqual(oracle.backend_name, "numpy")
+
+    def test_tensorflow_gpu_probe_reports_no_visible_gpu(self):
+        fake_tf = FakeTensorFlowProbe(visible_gpus=[], probe_device="/device:CPU:0")
+        with patch.object(exp2_module, "tc", object()), patch.object(exp2_module, "tf", fake_tf):
+            probe = exp2_module.get_tensorflow_gpu_probe(force_refresh=True)
+        self.assertFalse(probe.available)
+        self.assertEqual(probe.reason, "no visible GPUs")
+        self.assertEqual(probe.visible_gpus, ())
+
+    def test_tensorflow_gpu_probe_rejects_cpu_execution(self):
+        fake_tf = FakeTensorFlowProbe(
+            visible_gpus=["/physical_device:GPU:0"], probe_device="/device:CPU:0"
+        )
+        with patch.object(exp2_module, "tc", object()), patch.object(exp2_module, "tf", fake_tf):
+            probe = exp2_module.get_tensorflow_gpu_probe(force_refresh=True)
+        self.assertFalse(probe.available)
+        self.assertEqual(probe.reason, "probe op did not execute on GPU")
+        self.assertEqual(probe.selected_device, "/device:CPU:0")
+
+    def test_tensorflow_gpu_probe_accepts_gpu_execution(self):
+        fake_tf = FakeTensorFlowProbe(
+            visible_gpus=["/physical_device:GPU:0"], probe_device="/device:GPU:0"
+        )
+        with patch.object(exp2_module, "tc", object()), patch.object(exp2_module, "tf", fake_tf):
+            probe = exp2_module.get_tensorflow_gpu_probe(force_refresh=True)
+        self.assertTrue(probe.available)
+        self.assertEqual(probe.reason, "ok")
+        self.assertEqual(probe.selected_device, "/device:GPU:0")
+
+    def test_exp2_hybrid_backend_falls_back_when_gpu_probe_fails(self):
+        probe = TensorFlowGpuProbe(
+            available=False,
+            reason="probe op did not execute on GPU",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="/device:CPU:0",
+        )
+        with (
+            patch.object(exp2_module, "tc", object()),
+            patch.object(exp2_module, "tf", object()),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01, backend="hybrid")
+        self.assertEqual(oracle.backend_name, "numpy")
+        self.assertFalse(oracle.diagnostics_snapshot()["tensor_probe_available"])
+
+    def test_exp2_tensorcircuit_backend_raises_when_gpu_probe_fails(self):
+        probe = TensorFlowGpuProbe(
+            available=False,
+            reason="GPU probe op failed: broken",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="",
+        )
+        with (
+            patch.object(exp2_module, "tc", object()),
+            patch.object(exp2_module, "tf", object()),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GPU probe failed: GPU probe op failed: broken"):
+                Exp2Oracle(
+                    base_seed=17, max_m=20, sigma=0.01, backend="tensorcircuit"
+                )
+
+    def test_exp2_tensorcircuit_dtype_validation_rejects_unknown_value(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported TensorCircuit dtype"):
+            Exp2Oracle(
+                base_seed=17,
+                max_m=20,
+                sigma=0.01,
+                backend="numpy",
+                tensorcircuit_dtype="complex16",
+            )
+
+    def test_exp2_tensorcircuit_dtype_is_plumbed_to_runtime(self):
+        probe = TensorFlowGpuProbe(
+            available=True,
+            reason="ok",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="/device:GPU:0",
+        )
+        fake_tc = FakeTensorCircuitRuntime()
+        fake_tf = FakeTensorFlowRuntime()
+
+        class DtypeTrackingOracle(Exp2Oracle):
+            def _build_tensorcircuit_runner(self, gate_list, num_qubits):
+                def runner(param_batch):
+                    batch = len(param_batch)
+                    return np.tile(
+                        np.array([[0.6, 0.4]], dtype=np.float64), (batch, 1)
+                    )
+
+                return runner
+
+        with (
+            patch.object(exp2_module, "tc", fake_tc),
+            patch.object(exp2_module, "tf", fake_tf),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            oracle = DtypeTrackingOracle(
+                base_seed=17,
+                max_m=2,
+                sigma=0.01,
+                backend="tensorcircuit",
+                tensorcircuit_dtype="complex64",
+                collect_diagnostics=True,
+            )
+            oracle.get_h_terms(
+                "dtype",
+                [{"name": "U3", "act_on": [0], "parametric": True}],
+                1,
+                2,
+            )
+
+        self.assertEqual(fake_tc.dtype_calls, ["complex64"])
+        self.assertEqual(
+            oracle.diagnostics_snapshot()["tensorcircuit_dtype"], "complex64"
+        )
+
+    def test_exp2_diagnostics_track_tensor_build_cache_and_fallback(self):
+        probe = TensorFlowGpuProbe(
+            available=True,
+            reason="ok",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="/device:GPU:0",
+        )
+        gate_list = [{"name": "U3", "act_on": [0], "parametric": True}]
+
+        class DiagnosticsOracle(Exp2Oracle):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.fail_once = True
+
+            def _build_tensorcircuit_runner(self, gate_list, num_qubits):
+                def runner(param_batch):
+                    batch = len(param_batch)
+                    return np.tile(
+                        np.array([[0.6, 0.4]], dtype=np.float64), (batch, 1)
+                    )
+
+                return runner
+
+            def _sample_probabilities_batch_tensorcircuit(
+                self, gate_list, num_qubits, seeds
+            ):
+                if self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("boom")
+                return super()._sample_probabilities_batch_tensorcircuit(
+                    gate_list, num_qubits, seeds
+                )
+
+        fake_tc = FakeTensorCircuitRuntime()
+        fake_tf = FakeTensorFlowRuntime()
+        with (
+            patch.object(exp2_module, "tc", fake_tc),
+            patch.object(exp2_module, "tf", fake_tf),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            fallback_oracle = DiagnosticsOracle(
+                base_seed=17,
+                max_m=4,
+                sigma=0.01,
+                backend="hybrid",
+                hybrid_min_qubits=1,
+                hybrid_min_m=2,
+                collect_diagnostics=True,
+            )
+            fallback_oracle.get_h_terms("fallback", gate_list, 1, 2)
+            fallback_diag = fallback_oracle.diagnostics_snapshot()
+
+            tensor_oracle = DiagnosticsOracle(
+                base_seed=18,
+                max_m=4,
+                sigma=0.01,
+                backend="tensorcircuit",
+                collect_diagnostics=True,
+            )
+            tensor_oracle.fail_once = False
+            tensor_oracle.get_h_terms("tensor", gate_list, 1, 2)
+            tensor_oracle.get_h_terms("tensor2", gate_list, 1, 2)
+            tensor_diag = tensor_oracle.diagnostics_snapshot()
+
+        self.assertEqual(fallback_diag["fallback_to_numpy_count"], 1)
+        self.assertGreater(fallback_diag["numpy_execute_seconds"], 0.0)
+        self.assertEqual(tensor_diag["tensor_runner_build_count"], 1)
+        self.assertGreaterEqual(tensor_diag["tensor_runner_cache_hits"], 1)
+        self.assertIn(tensor_diag["last_tensor_device"], {"", "cpu"})
+
+    def test_exp2_tensor_runner_uses_tensorcircuit_vmap(self):
+        probe = TensorFlowGpuProbe(
+            available=True,
+            reason="ok",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="/device:GPU:0",
+        )
+
+        class VmapTrackingTensorCircuitRuntime:
+            rdtypestr = "float64"
+
+            def __init__(self) -> None:
+                self.dtype_calls: list[str] = []
+                self.vmap_calls: list[int] = []
+                self.backend = self
+
+            def set_backend(self, _name: str) -> None:
+                return None
+
+            def set_dtype(self, dtype_name: str) -> None:
+                self.dtype_calls.append(str(dtype_name))
+
+            def vmap(self, fn, vectorized_argnums=0):
+                self.vmap_calls.append(int(vectorized_argnums))
+
+                def runner(params):
+                    return np.stack([fn(param) for param in params], axis=0)
+
+                return runner
+
+            class Circuit:
+                def __init__(self, _num_qubits: int) -> None:
+                    return None
+
+                def u(self, _qubit: int, theta, phi, lbd) -> None:
+                    self._prob = np.array(
+                        [float(theta + phi + lbd), float(theta - phi - lbd)],
+                        dtype=np.float64,
+                    )
+
+                def cz(self, _q0: int, _q1: int) -> None:
+                    return None
+
+                def probability(self):
+                    return self._prob
+
+        fake_tc = VmapTrackingTensorCircuitRuntime()
+        fake_tf = FakeTensorFlowNoTracingRuntime()
+        with (
+            patch.object(exp2_module, "tc", fake_tc),
+            patch.object(exp2_module, "tf", fake_tf),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            oracle = Exp2Oracle(
+                base_seed=17,
+                max_m=2,
+                sigma=0.01,
+                backend="tensorcircuit",
+            )
+            oracle.get_h_terms(
+                "vmapped",
+                [{"name": "U3", "act_on": [0], "parametric": True}],
+                1,
+                2,
+            )
+
+        self.assertEqual(fake_tc.vmap_calls, [0])
 
     def test_exp2_batch_sampling_matches_sequential_reference_on_q4(self):
         gate_list = [
@@ -641,6 +1062,16 @@ class V0DatasetTests(unittest.TestCase):
             patch.object(exp2_module, "tf", object()),
             patch.object(
                 exp2_module,
+                "get_tensorflow_gpu_probe",
+                return_value=TensorFlowGpuProbe(
+                    available=True,
+                    reason="ok",
+                    visible_gpus=("/physical_device:GPU:0",),
+                    selected_device="/device:GPU:0",
+                ),
+            ),
+            patch.object(
+                exp2_module,
                 "_sample_probabilities_for_seeds_numpy",
                 side_effect=record_numpy,
             ),
@@ -661,8 +1092,10 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(oracle.tensor_batches, [20])
 
     @unittest.skipUnless(
-        exp2_module.tc is not None and exp2_module.tf is not None,
-        "tensorcircuit/tensorflow not installed",
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
     )
     def test_exp2_tensorcircuit_backend_smoke(self):
         gate_list = [
@@ -680,8 +1113,10 @@ class V0DatasetTests(unittest.TestCase):
         self.assertTrue(np.isfinite(out.stderr))
 
     @unittest.skipUnless(
-        exp2_module.tc is not None and exp2_module.tf is not None,
-        "tensorcircuit/tensorflow not installed",
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
     )
     def test_exp2_tensorcircuit_matches_numpy_reference_on_q4(self):
         gate_list = [
@@ -703,8 +1138,39 @@ class V0DatasetTests(unittest.TestCase):
         np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
 
     @unittest.skipUnless(
-        exp2_module.tc is not None and exp2_module.tf is not None,
-        "tensorcircuit/tensorflow not installed",
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
+    )
+    def test_exp2_tensorcircuit_complex64_matches_numpy_reference_on_q4(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+        ]
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_tc = Exp2Oracle(
+            base_seed=29,
+            max_m=20,
+            sigma=0.01,
+            backend="tensorcircuit",
+            tensorcircuit_dtype="complex64",
+        )
+
+        h_np = oracle_np.get_h_terms("q4_tc_ref_c64", gate_list, 4, 20)
+        h_tc = oracle_tc.get_h_terms("q4_tc_ref_c64", gate_list, 4, 20)
+
+        np.testing.assert_allclose(h_tc, h_np, rtol=1e-5, atol=1e-6)
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
     )
     def test_exp2_tensorcircuit_matches_numpy_reference_on_q6(self):
         gate_list = [
@@ -741,8 +1207,137 @@ class V0DatasetTests(unittest.TestCase):
         np.testing.assert_allclose(h_tc, h_np, rtol=1e-9, atol=1e-9)
 
     @unittest.skipUnless(
-        exp2_module.tc is not None and exp2_module.tf is not None,
-        "tensorcircuit/tensorflow not installed",
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
+    )
+    def test_exp2_tensorcircuit_complex64_matches_numpy_reference_on_q7(self):
+        gate_list = [
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "CZ", "act_on": [5, 6], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [5, 6], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [6], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [6], "parametric": True},
+        ]
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_tc = Exp2Oracle(
+            base_seed=29,
+            max_m=20,
+            sigma=0.01,
+            backend="tensorcircuit",
+            tensorcircuit_dtype="complex64",
+        )
+
+        h_np = oracle_np.get_h_terms("q7_tc_ref_c64", gate_list, 7, 20)
+        h_tc = oracle_tc.get_h_terms("q7_tc_ref_c64", gate_list, 7, 20)
+
+        np.testing.assert_allclose(h_tc, h_np, rtol=1e-5, atol=1e-6)
+
+    def test_benchmark_same_circuit_case_reports_diagnostics(self):
+        BenchmarkOracleStub.instances = []
+        circuits = [
+            (
+                "bench_same",
+                [{"name": "U3", "act_on": [0], "parametric": True}],
+            )
+        ]
+        with (
+            patch.object(
+                benchmark_module, "build_benchmark_circuits", return_value=circuits
+            ),
+            patch.object(benchmark_module, "Exp2Oracle", BenchmarkOracleStub),
+        ):
+            row = benchmark_module.benchmark_case(
+                backend="tensorcircuit",
+                num_qubits=1,
+                m=20,
+                repeats=2,
+                warmups=1,
+                global_seed=123,
+                sigma=0.01,
+                case_mode="same-circuit",
+                distinct_circuits=5,
+                collect_diagnostics=True,
+                tensorcircuit_dtype="complex64",
+            )
+
+        self.assertEqual(row["case_mode"], "same-circuit")
+        self.assertEqual(row["distinct_circuits"], 1)
+        self.assertEqual(row["tensorcircuit_dtype"], "complex64")
+        self.assertIn("tensor_runner_build_seconds", row)
+        self.assertIn("parameter_batch_seconds", row)
+        self.assertIn("backend_exec_seconds", row)
+        self.assertEqual(BenchmarkOracleStub.instances[-1].tensorcircuit_dtype, "complex64")
+
+    def test_benchmark_many_circuits_case_uses_requested_count(self):
+        BenchmarkOracleStub.instances = []
+        circuits = [
+            (f"bench_{idx}", [{"name": "U3", "act_on": [0], "parametric": True}])
+            for idx in range(3)
+        ]
+        with (
+            patch.object(
+                benchmark_module, "build_benchmark_circuits", return_value=circuits
+            ),
+            patch.object(benchmark_module, "Exp2Oracle", BenchmarkOracleStub),
+        ):
+            row = benchmark_module.benchmark_case(
+                backend="numpy",
+                num_qubits=1,
+                m=20,
+                repeats=1,
+                warmups=0,
+                global_seed=123,
+                sigma=0.01,
+                case_mode="many-circuits",
+                distinct_circuits=3,
+                collect_diagnostics=True,
+                tensorcircuit_dtype="complex128",
+            )
+
+        self.assertEqual(row["case_mode"], "many-circuits")
+        self.assertEqual(row["distinct_circuits"], 3)
+        self.assertEqual(row["fallback_to_numpy_count"], 0)
+        self.assertEqual(len(BenchmarkOracleStub.instances[-1].calls), 3)
+
+    @unittest.skipUnless(
+        exp2_module.tc is not None
+        and exp2_module.tf is not None
+        and exp2_module.get_tensorflow_gpu_probe().available,
+        "tensorcircuit GPU backend unavailable",
     )
     def test_exp2_tensorcircuit_matches_numpy_reference_on_q7(self):
         gate_list = [
@@ -860,6 +1455,7 @@ class V0DatasetTests(unittest.TestCase):
                 build_pairs_stage["exp2_backend_policy"],
                 {
                     "mode": "hybrid",
+                    "tensor_precision": "complex128",
                     "tensorcircuit_min_qubits": 7,
                     "tensorcircuit_min_m": 5000,
                 },
@@ -925,6 +1521,7 @@ class V0DatasetTests(unittest.TestCase):
                 manifest["stages"]["gold-audit"]["exp2_backend_policy"],
                 {
                     "mode": "hybrid",
+                    "tensor_precision": "complex128",
                     "tensorcircuit_min_qubits": 7,
                     "tensorcircuit_min_m": 5000,
                 },
@@ -933,6 +1530,7 @@ class V0DatasetTests(unittest.TestCase):
                 manifest["stages"]["re-audit"]["exp2_backend_policy"],
                 {
                     "mode": "hybrid",
+                    "tensor_precision": "complex128",
                     "tensorcircuit_min_qubits": 7,
                     "tensorcircuit_min_m": 5000,
                 },
