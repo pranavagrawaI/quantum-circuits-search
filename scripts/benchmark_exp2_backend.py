@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 from v0_dataset.circuit import build_circuit_rows, circuit_signature, parse_gate_list
 from v0_dataset.config import V0Config
-from v0_dataset.exp2 import Exp2Oracle, get_tensorflow_gpu_probe, tf
+from v0_dataset.exp2 import Exp2Oracle, get_jax_backend_probe, get_tensorflow_gpu_probe, tf
 
 
 def _csv_ints(raw: str) -> list[int]:
@@ -225,20 +225,32 @@ def benchmark_case(
         "term_count": int(term_counts[0]) if term_counts else 0,
         "circuit_id": str(circuits[0][0]),
         "gate_count": int(len(circuits[0][1])),
+        "probe_available": bool(diagnostics["probe_available"]),
+        "probe_reason": str(diagnostics["probe_reason"]),
+        "runner_build_count": int(diagnostics["runner_build_count"]),
+        "runner_cache_hits": int(diagnostics["runner_cache_hits"]),
+        "runner_build_seconds": float(diagnostics["runner_build_seconds"]),
+        "parameter_batch_seconds": float(diagnostics["parameter_batch_seconds"]),
+        "backend_execute_seconds": float(diagnostics["backend_execute_seconds"]),
+        "backend_exec_seconds": float(diagnostics["backend_execute_seconds"]),
+        "fallback_to_numpy_count": int(diagnostics["fallback_to_numpy_count"]),
+        "last_backend_device": str(diagnostics["last_backend_device"]),
         "tensor_probe_available": bool(diagnostics["tensor_probe_available"]),
         "tensor_probe_reason": str(diagnostics["tensor_probe_reason"]),
         "tensor_runner_build_count": int(diagnostics["tensor_runner_build_count"]),
         "tensor_runner_build_seconds": float(
             diagnostics["tensor_runner_build_seconds"]
         ),
-        "parameter_batch_seconds": float(diagnostics["parameter_batch_seconds"]),
-        "backend_exec_seconds": float(
-            diagnostics["tensor_execute_seconds"] + diagnostics["numpy_execute_seconds"]
-        ),
-        "fallback_to_numpy_count": int(diagnostics["fallback_to_numpy_count"]),
         "last_tensor_device": str(diagnostics["last_tensor_device"]),
+        "jax_probe_available": bool(diagnostics["jax_probe_available"]),
+        "jax_probe_reason": str(diagnostics["jax_probe_reason"]),
+        "jax_runner_build_count": int(diagnostics["jax_runner_build_count"]),
+        "jax_runner_build_seconds": float(diagnostics["jax_runner_build_seconds"]),
+        "last_jax_device": str(diagnostics["last_jax_device"]),
         "visible_gpus": list(diagnostics["visible_gpus"]),
         "selected_device": str(diagnostics["selected_device"]),
+        "jax_visible_devices": list(diagnostics["jax_visible_devices"]),
+        "jax_selected_device": str(diagnostics["jax_selected_device"]),
     }
     if len(elapsed_seconds) > 1:
         out["stdev_seconds"] = float(statistics.stdev(elapsed_seconds))
@@ -248,12 +260,24 @@ def benchmark_case(
 
 
 def _gpu_summary() -> list[str]:
-    if tf is None:
-        return []
+    summary: list[str] = []
+    if tf is not None:
+        try:
+            summary.extend(
+                [f"tensorflow:{gpu}" for gpu in get_tensorflow_gpu_probe().visible_gpus]
+            )
+        except Exception:
+            pass
     try:
-        return list(get_tensorflow_gpu_probe().visible_gpus)
+        jax_probe = get_jax_backend_probe()
+        summary.extend(
+            [f"jax:{device}" for device in jax_probe.visible_devices]
+            if jax_probe.available
+            else []
+        )
     except Exception:
-        return []
+        pass
+    return summary
 
 
 def _print_summary(results: list[dict[str, Any]]) -> None:
@@ -262,9 +286,9 @@ def _print_summary(results: list[dict[str, Any]]) -> None:
     print(f"Visible GPUs: {_gpu_summary()}")
     print()
     print(
-        "backend | dtype | mode | q | m | circuits | mean_s | build_s | param_s | exec_s | fallback | probe | estimate"
+        "backend | dtype | mode | q | m | circuits | mean_s | build_s | param_s | exec_s | probe | device | estimate"
     )
-    print("-" * 144)
+    print("-" * 160)
     for row in results:
         print(
             f"{row['backend']:12s} | "
@@ -274,11 +298,11 @@ def _print_summary(results: list[dict[str, Any]]) -> None:
             f"{row['m']:>5d} | "
             f"{row['distinct_circuits']:>8d} | "
             f"{row['mean_seconds']:>6.3f} | "
-            f"{row['tensor_runner_build_seconds']:>7.3f} | "
+            f"{row['runner_build_seconds']:>7.3f} | "
             f"{row['parameter_batch_seconds']:>7.3f} | "
-            f"{row['backend_exec_seconds']:>6.3f} | "
-            f"{row['fallback_to_numpy_count']:>8d} | "
-            f"{str(row['tensor_probe_available']):>5s} | "
+            f"{row['backend_execute_seconds']:>6.3f} | "
+            f"{str(row['probe_available']):>5s} | "
+            f"{row['last_backend_device'][:26]:26s} | "
             f"{row['mean_estimate']:.8f}"
         )
 

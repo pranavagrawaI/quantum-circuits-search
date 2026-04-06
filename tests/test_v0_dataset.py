@@ -21,7 +21,7 @@ from v0_dataset.circuit import (
     validate_circuit,
 )
 from v0_dataset.config import V0Config
-from v0_dataset.exp2 import Exp2Oracle, TensorFlowGpuProbe
+from v0_dataset.exp2 import Exp2Oracle, JaxBackendProbe, TensorFlowGpuProbe
 from v0_dataset.io import load_manifest, read_parquet
 from v0_dataset.pairs import (
     adjacent_commuting_candidates,
@@ -287,25 +287,49 @@ class BenchmarkOracleStub:
         return {
             "backend_requested": self.backend_name,
             "backend_selected": self.backend_name,
+            "probe_available": True,
+            "probe_reason": "ok",
             "tensor_probe_available": True,
             "tensor_probe_reason": "ok",
             "visible_gpus": ["/physical_device:GPU:0"],
             "selected_device": "/device:GPU:0",
+            "jax_probe_available": self.backend_name == "jax",
+            "jax_probe_reason": "ok (gpu)" if self.backend_name == "jax" else "",
+            "jax_visible_devices": ["CudaDevice(id=0)"] if self.backend_name == "jax" else [],
+            "jax_selected_device": "CudaDevice(id=0)" if self.backend_name == "jax" else "",
+            "jax_default_platform": "gpu" if self.backend_name == "jax" else "",
             "tensorcircuit_dtype": self.tensorcircuit_dtype,
+            "runner_build_count": build_count,
+            "runner_cache_hits": max(0, len(self.calls) - build_count),
+            "runner_build_seconds": 0.25,
             "tensor_runner_build_count": build_count,
             "tensor_runner_cache_hits": max(0, len(self.calls) - build_count),
             "tensor_runner_build_seconds": 0.25,
+            "jax_runner_build_count": build_count if self.backend_name == "jax" else 0,
+            "jax_runner_cache_hits": max(0, len(self.calls) - build_count)
+            if self.backend_name == "jax"
+            else 0,
+            "jax_runner_build_seconds": 0.25 if self.backend_name == "jax" else 0.0,
             "parameter_batch_seconds": 0.5,
-            "tensor_execute_seconds": 0.75,
+            "backend_execute_seconds": 0.75,
+            "tensor_execute_seconds": 0.0 if self.backend_name == "jax" else 0.75,
+            "jax_execute_seconds": 0.75 if self.backend_name == "jax" else 0.0,
             "numpy_execute_seconds": 0.0,
             "fallback_to_numpy_count": 0,
             "last_tensor_device": "/device:GPU:0",
+            "last_jax_device": "CudaDevice(id=0)" if self.backend_name == "jax" else "",
+            "last_backend_device": (
+                "CudaDevice(id=0)"
+                if self.backend_name == "jax"
+                else "/device:GPU:0"
+            ),
         }
 
 
 class V0DatasetTests(unittest.TestCase):
     def setUp(self) -> None:
         exp2_module._TENSORFLOW_GPU_PROBE_CACHE = None
+        exp2_module._JAX_BACKEND_PROBE_CACHE = None
         BenchmarkOracleStub.instances = []
 
     def _pipeline_cfg(self, td: str) -> V0Config:
@@ -354,6 +378,30 @@ class V0DatasetTests(unittest.TestCase):
             {"name": "U3", "act_on": [2], "parametric": True},
             {"name": "U3", "act_on": [3], "parametric": True},
         ]
+
+    def _assert_jax_matches_numpy(
+        self,
+        gate_list: list[dict[str, object]],
+        num_qubits: int,
+        dtype: str = "complex128",
+        rtol: float = 1e-9,
+        atol: float = 1e-9,
+    ) -> None:
+        oracle_np = Exp2Oracle(base_seed=29, max_m=20, sigma=0.01, backend="numpy")
+        oracle_jax = Exp2Oracle(
+            base_seed=29,
+            max_m=20,
+            sigma=0.01,
+            backend="jax",
+            tensorcircuit_dtype=dtype,
+        )
+
+        h_np = oracle_np.get_h_terms(f"jax_ref_np_{num_qubits}_{dtype}", gate_list, num_qubits, 20)
+        h_jax = oracle_jax.get_h_terms(
+            f"jax_ref_jax_{num_qubits}_{dtype}", gate_list, num_qubits, 20
+        )
+
+        np.testing.assert_allclose(h_jax, h_np, rtol=rtol, atol=atol)
 
     def test_generator_is_deterministic(self):
         rows_a = build_circuit_rows(
@@ -804,6 +852,24 @@ class V0DatasetTests(unittest.TestCase):
                     base_seed=17, max_m=20, sigma=0.01, backend="tensorcircuit"
                 )
 
+    def test_exp2_jax_backend_raises_when_jax_missing(self):
+        probe = JaxBackendProbe(
+            available=False,
+            reason="jax unavailable",
+            visible_devices=(),
+            selected_device="",
+            default_platform="",
+        )
+        with (
+            patch.object(exp2_module, "jax", None),
+            patch.object(exp2_module, "jnp", None),
+            patch.object(exp2_module, "get_jax_backend_probe", return_value=probe),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "jax backend requested but unavailable: jax unavailable"
+            ):
+                Exp2Oracle(base_seed=17, max_m=20, sigma=0.01, backend="jax")
+
     def test_exp2_tensorcircuit_dtype_validation_rejects_unknown_value(self):
         with self.assertRaisesRegex(ValueError, "Unsupported TensorCircuit dtype"):
             Exp2Oracle(
@@ -925,9 +991,14 @@ class V0DatasetTests(unittest.TestCase):
 
         self.assertEqual(fallback_diag["fallback_to_numpy_count"], 1)
         self.assertGreater(fallback_diag["numpy_execute_seconds"], 0.0)
+        self.assertEqual(fallback_diag["runner_build_count"], 0)
+        self.assertEqual(fallback_diag["last_backend_device"], "cpu")
         self.assertEqual(tensor_diag["tensor_runner_build_count"], 1)
+        self.assertEqual(tensor_diag["runner_build_count"], 1)
         self.assertGreaterEqual(tensor_diag["tensor_runner_cache_hits"], 1)
+        self.assertGreaterEqual(tensor_diag["runner_cache_hits"], 1)
         self.assertIn(tensor_diag["last_tensor_device"], {"", "cpu"})
+        self.assertIn(tensor_diag["last_backend_device"], {"", "cpu"})
 
     def test_exp2_tensor_runner_uses_tensorcircuit_vmap(self):
         probe = TensorFlowGpuProbe(
@@ -1266,6 +1337,129 @@ class V0DatasetTests(unittest.TestCase):
 
         np.testing.assert_allclose(h_tc, h_np, rtol=1e-5, atol=1e-6)
 
+    @unittest.skipUnless(
+        exp2_module.jax is not None and exp2_module.jnp is not None,
+        "jax backend unavailable",
+    )
+    def test_exp2_jax_complex128_matches_numpy_reference_on_q4(self):
+        self._assert_jax_matches_numpy(
+            gate_list=self._commuting_fixture(),
+            num_qubits=4,
+            dtype="complex128",
+            rtol=1e-9,
+            atol=1e-9,
+        )
+
+    @unittest.skipUnless(
+        exp2_module.jax is not None and exp2_module.jnp is not None,
+        "jax backend unavailable",
+    )
+    def test_exp2_jax_complex64_matches_numpy_reference_on_q4(self):
+        self._assert_jax_matches_numpy(
+            gate_list=self._commuting_fixture(),
+            num_qubits=4,
+            dtype="complex64",
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+    @unittest.skipUnless(
+        exp2_module.jax is not None and exp2_module.jnp is not None,
+        "jax backend unavailable",
+    )
+    def test_exp2_jax_matches_numpy_reference_on_q6(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+        ]
+        self._assert_jax_matches_numpy(
+            gate_list=gate_list,
+            num_qubits=6,
+            dtype="complex128",
+            rtol=1e-9,
+            atol=1e-9,
+        )
+
+    @unittest.skipUnless(
+        exp2_module.jax is not None and exp2_module.jnp is not None,
+        "jax backend unavailable",
+    )
+    def test_exp2_jax_matches_numpy_reference_on_q7(self):
+        gate_list = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+            {"name": "U3", "act_on": [2], "parametric": True},
+            {"name": "CZ", "act_on": [2, 3], "parametric": False},
+            {"name": "U3", "act_on": [4], "parametric": True},
+            {"name": "CZ", "act_on": [4, 5], "parametric": False},
+            {"name": "U3", "act_on": [6], "parametric": True},
+            {"name": "CZ", "act_on": [1, 2], "parametric": False},
+            {"name": "U3", "act_on": [3], "parametric": True},
+            {"name": "CZ", "act_on": [3, 4], "parametric": False},
+            {"name": "U3", "act_on": [5], "parametric": True},
+            {"name": "CZ", "act_on": [5, 6], "parametric": False},
+        ]
+        self._assert_jax_matches_numpy(
+            gate_list=gate_list,
+            num_qubits=7,
+            dtype="complex128",
+            rtol=1e-9,
+            atol=1e-9,
+        )
+
+    @unittest.skipUnless(
+        exp2_module.jax is not None and exp2_module.jnp is not None,
+        "jax backend unavailable",
+    )
+    def test_exp2_jax_runner_cache_reuses_same_signature_and_shape(self):
+        gate_list = [{"name": "U3", "act_on": [0], "parametric": True}]
+
+        class CacheTrackingOracle(Exp2Oracle):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.build_calls: list[tuple[int, int, int]] = []
+
+            def _build_jax_runner(self, gate_list, num_qubits, batch_size, param_count):
+                self.build_calls.append(
+                    (int(num_qubits), int(batch_size), int(param_count))
+                )
+
+                def runner(param_batch):
+                    batch = len(param_batch)
+                    return np.tile(
+                        np.array([[0.6, 0.4]], dtype=np.float64), (batch, 1)
+                    )
+
+                return runner
+
+        oracle = CacheTrackingOracle(
+            base_seed=17,
+            max_m=4,
+            sigma=0.01,
+            backend="jax",
+            collect_diagnostics=True,
+        )
+
+        oracle.get_h_terms("jax_cache_a", gate_list, 1, 2)
+        oracle.get_h_terms("jax_cache_b", gate_list, 1, 2)
+        oracle.get_h_terms("jax_cache_c", gate_list, 1, 4)
+        diag = oracle.diagnostics_snapshot()
+
+        self.assertEqual(oracle.build_calls, [(1, 2, 3), (1, 4, 3)])
+        self.assertEqual(diag["jax_runner_build_count"], 2)
+        self.assertEqual(diag["runner_build_count"], 2)
+        self.assertGreaterEqual(diag["jax_runner_cache_hits"], 1)
+        self.assertGreaterEqual(diag["runner_cache_hits"], 1)
+
     def test_benchmark_same_circuit_case_reports_diagnostics(self):
         BenchmarkOracleStub.instances = []
         circuits = [
@@ -1297,8 +1491,12 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(row["case_mode"], "same-circuit")
         self.assertEqual(row["distinct_circuits"], 1)
         self.assertEqual(row["tensorcircuit_dtype"], "complex64")
+        self.assertIn("probe_available", row)
+        self.assertIn("probe_reason", row)
+        self.assertIn("runner_build_seconds", row)
         self.assertIn("tensor_runner_build_seconds", row)
         self.assertIn("parameter_batch_seconds", row)
+        self.assertIn("backend_execute_seconds", row)
         self.assertIn("backend_exec_seconds", row)
         self.assertEqual(BenchmarkOracleStub.instances[-1].tensorcircuit_dtype, "complex64")
 
@@ -1332,6 +1530,48 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(row["distinct_circuits"], 3)
         self.assertEqual(row["fallback_to_numpy_count"], 0)
         self.assertEqual(len(BenchmarkOracleStub.instances[-1].calls), 3)
+
+    def test_benchmark_jax_case_reports_neutral_diagnostics(self):
+        BenchmarkOracleStub.instances = []
+        circuits = [
+            ("bench_jax", [{"name": "U3", "act_on": [0], "parametric": True}])
+        ]
+        with (
+            patch.object(
+                benchmark_module, "build_benchmark_circuits", return_value=circuits
+            ),
+            patch.object(benchmark_module, "Exp2Oracle", BenchmarkOracleStub),
+        ):
+            row = benchmark_module.benchmark_case(
+                backend="jax",
+                num_qubits=1,
+                m=20,
+                repeats=1,
+                warmups=0,
+                global_seed=123,
+                sigma=0.01,
+                case_mode="same-circuit",
+                distinct_circuits=1,
+                collect_diagnostics=True,
+                tensorcircuit_dtype="complex128",
+            )
+
+        self.assertEqual(row["backend"], "jax")
+        self.assertTrue(row["probe_available"])
+        self.assertEqual(row["last_backend_device"], "CudaDevice(id=0)")
+        self.assertIn("runner_build_count", row)
+        self.assertIn("runner_cache_hits", row)
+        self.assertIn("backend_execute_seconds", row)
+
+    def test_benchmark_parse_args_accepts_jax_backend(self):
+        with patch("sys.argv", ["benchmark_exp2_backend.py", "--backends", "jax"]):
+            args = benchmark_module.parse_args()
+        self.assertEqual(args.backends, "jax")
+
+    def test_benchmark_parse_args_default_backends_excludes_jax(self):
+        with patch("sys.argv", ["benchmark_exp2_backend.py"]):
+            args = benchmark_module.parse_args()
+        self.assertEqual(args.backends, "numpy,tensorcircuit")
 
     @unittest.skipUnless(
         exp2_module.tc is not None

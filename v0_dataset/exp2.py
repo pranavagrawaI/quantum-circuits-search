@@ -14,6 +14,15 @@ except Exception:
     tc = None
     tf = None
 
+try:
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+except Exception:
+    jax = None
+    jnp = None
+
 
 def _u3_matrix(theta: float, phi: float, lam: float) -> np.ndarray:
     c = math.cos(theta / 2.0)
@@ -39,13 +48,19 @@ def _apply_single_qubit(
 
 
 def _apply_cz(state: np.ndarray, q1: int, q2: int, num_qubits: int) -> np.ndarray:
-    idx = np.arange(2**num_qubits)
+    return state * _cz_phase_mask(num_qubits, q1, q2, dtype=state.dtype)
+
+
+def _cz_phase_mask(
+    num_qubits: int, q1: int, q2: int, dtype: np.dtype | type[np.complexfloating]
+) -> np.ndarray:
+    idx = np.arange(2**num_qubits, dtype=np.int64)
     bit1 = num_qubits - 1 - int(q1)
     bit2 = num_qubits - 1 - int(q2)
     mask = ((idx >> bit1) & 1) & ((idx >> bit2) & 1)
-    new_state = state.copy()
-    new_state[mask == 1] *= -1.0
-    return new_state
+    phase = np.ones(2**num_qubits, dtype=dtype)
+    phase[mask == 1] = -1.0
+    return phase
 
 
 def _sample_probabilities_for_seed(
@@ -149,7 +164,17 @@ class TensorFlowGpuProbe:
     selected_device: str
 
 
+@dataclass(frozen=True)
+class JaxBackendProbe:
+    available: bool
+    reason: str
+    visible_devices: tuple[str, ...]
+    selected_device: str
+    default_platform: str
+
+
 _TENSORFLOW_GPU_PROBE_CACHE: TensorFlowGpuProbe | None = None
+_JAX_BACKEND_PROBE_CACHE: JaxBackendProbe | None = None
 
 
 def _probe_tensorflow_gpu() -> TensorFlowGpuProbe:
@@ -215,6 +240,85 @@ def get_tensorflow_gpu_probe(force_refresh: bool = False) -> TensorFlowGpuProbe:
     return _TENSORFLOW_GPU_PROBE_CACHE
 
 
+def _describe_jax_device(value: Any) -> str:
+    if value is None:
+        return ""
+    devices_fn = getattr(value, "devices", None)
+    if callable(devices_fn):
+        try:
+            devices = tuple(str(device) for device in devices_fn())
+        except TypeError:
+            devices = tuple(str(device) for device in devices_fn)
+        if devices:
+            return ",".join(devices)
+    device_attr = getattr(value, "device", "")
+    if callable(device_attr):
+        try:
+            device_attr = device_attr()
+        except TypeError:
+            device_attr = ""
+    return str(device_attr)
+
+
+def _probe_jax_backend() -> JaxBackendProbe:
+    if jax is None or jnp is None:
+        return JaxBackendProbe(
+            available=False,
+            reason="jax unavailable",
+            visible_devices=(),
+            selected_device="",
+            default_platform="",
+        )
+
+    try:
+        devices = tuple(jax.devices())
+    except Exception as exc:
+        return JaxBackendProbe(
+            available=False,
+            reason=f"failed to list devices: {exc}",
+            visible_devices=(),
+            selected_device="",
+            default_platform="",
+        )
+
+    if not devices:
+        return JaxBackendProbe(
+            available=False,
+            reason="no visible devices",
+            visible_devices=(),
+            selected_device="",
+            default_platform="",
+        )
+
+    try:
+        sample = jnp.asarray([1.0], dtype=jnp.float32)
+        selected_device = _describe_jax_device(sample)
+        default_platform = str(jax.default_backend())
+    except Exception as exc:
+        return JaxBackendProbe(
+            available=False,
+            reason=f"probe op failed: {exc}",
+            visible_devices=tuple(str(device) for device in devices),
+            selected_device="",
+            default_platform="",
+        )
+
+    return JaxBackendProbe(
+        available=True,
+        reason=f"ok ({default_platform})",
+        visible_devices=tuple(str(device) for device in devices),
+        selected_device=selected_device,
+        default_platform=default_platform,
+    )
+
+
+def get_jax_backend_probe(force_refresh: bool = False) -> JaxBackendProbe:
+    global _JAX_BACKEND_PROBE_CACHE
+    if force_refresh or _JAX_BACKEND_PROBE_CACHE is None:
+        _JAX_BACKEND_PROBE_CACHE = _probe_jax_backend()
+    return _JAX_BACKEND_PROBE_CACHE
+
+
 class Exp2Oracle:
     """Deterministic Exp2 oracle with per-circuit caching for tier escalation."""
 
@@ -241,7 +345,7 @@ class Exp2Oracle:
         self.tensorcircuit_dtype = self._normalize_tensorcircuit_dtype(
             tensorcircuit_dtype
         )
-        if self._requested_backend == "numpy":
+        if self._requested_backend in {"numpy", "jax"}:
             self._tensor_gpu_probe = TensorFlowGpuProbe(
                 available=False,
                 reason="tensor backend not requested",
@@ -251,6 +355,17 @@ class Exp2Oracle:
         else:
             self._tensor_gpu_probe = get_tensorflow_gpu_probe()
         self._tensor_backend_available = bool(self._tensor_gpu_probe.available)
+        if self._requested_backend == "jax":
+            self._jax_backend_probe = get_jax_backend_probe()
+        else:
+            self._jax_backend_probe = JaxBackendProbe(
+                available=False,
+                reason="jax backend not requested",
+                visible_devices=(),
+                selected_device="",
+                default_platform="",
+            )
+        self._jax_backend_available = bool(self._jax_backend_probe.available)
         self._backend_mode = self._resolve_backend_mode(str(backend))
         self.hybrid_min_qubits = int(hybrid_min_qubits)
         self.hybrid_min_m = int(hybrid_min_m)
@@ -267,6 +382,9 @@ class Exp2Oracle:
         self._compiled_probability_runners: dict[
             tuple[int, tuple[tuple[str, tuple[int, ...]], ...]], Any
         ] = {}
+        self._compiled_jax_probability_runners: dict[
+            tuple[int, tuple[tuple[str, tuple[int, ...]], ...], int, str], Any
+        ] = {}
         self._diagnostics: dict[str, Any] = {
             "backend_requested": self._requested_backend,
             "backend_selected": self.backend_name,
@@ -278,11 +396,21 @@ class Exp2Oracle:
             "tensor_runner_build_count": 0,
             "tensor_runner_cache_hits": 0,
             "tensor_runner_build_seconds": 0.0,
+            "jax_probe_available": bool(self._jax_backend_probe.available),
+            "jax_probe_reason": str(self._jax_backend_probe.reason),
+            "jax_visible_devices": list(self._jax_backend_probe.visible_devices),
+            "jax_selected_device": str(self._jax_backend_probe.selected_device),
+            "jax_default_platform": str(self._jax_backend_probe.default_platform),
+            "jax_runner_build_count": 0,
+            "jax_runner_cache_hits": 0,
+            "jax_runner_build_seconds": 0.0,
             "parameter_batch_seconds": 0.0,
             "tensor_execute_seconds": 0.0,
+            "jax_execute_seconds": 0.0,
             "numpy_execute_seconds": 0.0,
             "fallback_to_numpy_count": 0,
             "last_tensor_device": "",
+            "last_jax_device": "",
         }
 
     def seed_schedule(self, num_qubits: int, m: int) -> list[int]:
@@ -369,6 +497,35 @@ class Exp2Oracle:
         out = dict(self._diagnostics)
         out["backend_selected"] = self.backend_name
         out["visible_gpus"] = list(out["visible_gpus"])
+        out["jax_visible_devices"] = list(out["jax_visible_devices"])
+        out["runner_build_count"] = int(
+            out["tensor_runner_build_count"] + out["jax_runner_build_count"]
+        )
+        out["runner_cache_hits"] = int(
+            out["tensor_runner_cache_hits"] + out["jax_runner_cache_hits"]
+        )
+        out["runner_build_seconds"] = float(
+            out["tensor_runner_build_seconds"] + out["jax_runner_build_seconds"]
+        )
+        out["backend_execute_seconds"] = float(
+            out["tensor_execute_seconds"]
+            + out["jax_execute_seconds"]
+            + out["numpy_execute_seconds"]
+        )
+        if self._backend_mode == "jax":
+            out["probe_available"] = bool(out["jax_probe_available"])
+            out["probe_reason"] = str(out["jax_probe_reason"])
+            out["last_backend_device"] = str(out["last_jax_device"])
+        elif self._backend_mode == "numpy":
+            out["probe_available"] = False
+            out["probe_reason"] = "numpy backend does not probe accelerators"
+            out["last_backend_device"] = "cpu"
+        else:
+            out["probe_available"] = bool(out["tensor_probe_available"])
+            out["probe_reason"] = str(out["tensor_probe_reason"])
+            out["last_backend_device"] = (
+                str(out["last_tensor_device"]) if out["last_tensor_device"] else "cpu"
+            )
         return out
 
     def _ensure_qubit_init(self, num_qubits: int) -> None:
@@ -396,12 +553,17 @@ class Exp2Oracle:
         return m_eff
 
     def _resolve_backend_mode(self, backend: str) -> str:
-        if backend not in {"auto", "numpy", "tensorcircuit", "hybrid"}:
+        if backend not in {"auto", "numpy", "tensorcircuit", "hybrid", "jax"}:
             raise ValueError(f"Unsupported Exp2 backend: {backend}")
         if backend == "tensorcircuit" and not self._tensor_backend_available:
             raise RuntimeError(
                 "tensorcircuit backend requested but GPU probe failed: "
                 f"{self._tensor_gpu_probe.reason}"
+            )
+        if backend == "jax" and not self._jax_backend_available:
+            raise RuntimeError(
+                "jax backend requested but unavailable: "
+                f"{self._jax_backend_probe.reason}"
             )
         return backend
 
@@ -413,6 +575,8 @@ class Exp2Oracle:
         return self._backend_mode
 
     def _active_backend_name(self, num_qubits: int, requested_m: int) -> str:
+        if self._backend_mode == "jax":
+            return "jax"
         if self._backend_mode == "tensorcircuit":
             return "tensorcircuit"
         if self._backend_mode == "numpy":
@@ -452,6 +616,8 @@ class Exp2Oracle:
             return np.empty((0, 2**num_qubits), dtype=np.float64)
         self.backend_name = self._active_backend_name(num_qubits, requested_m)
         self._diag_set("backend_selected", self.backend_name)
+        if self.backend_name == "jax":
+            return self._sample_probabilities_batch_jax(gate_list, num_qubits, seeds)
         if self.backend_name == "tensorcircuit":
             try:
                 return self._sample_probabilities_batch_tensorcircuit(
@@ -488,6 +654,146 @@ class Exp2Oracle:
         if start is not None:
             self._diag_add("parameter_batch_seconds", time.perf_counter() - start)
         return out
+
+    def _sample_probabilities_batch_jax(
+        self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
+    ) -> np.ndarray:
+        if jax is None or jnp is None:
+            raise RuntimeError("jax backend requested but unavailable: jax unavailable")
+
+        params = self._sample_parameter_batch(gate_list, seeds)
+        signature = (
+            int(num_qubits),
+            _circuit_signature(gate_list),
+            int(len(seeds)),
+            self.tensorcircuit_dtype,
+        )
+        runner = self._compiled_jax_probability_runners.get(signature)
+        if runner is None:
+            build_start = time.perf_counter() if self.collect_diagnostics else None
+            runner = self._build_jax_runner(
+                gate_list=gate_list,
+                num_qubits=num_qubits,
+                batch_size=int(len(seeds)),
+                param_count=int(params.shape[1]),
+            )
+            if build_start is not None:
+                self._diag_add(
+                    "jax_runner_build_seconds", time.perf_counter() - build_start
+                )
+            self._diag_add("jax_runner_build_count", 1)
+            self._compiled_jax_probability_runners[signature] = runner
+        else:
+            self._diag_add("jax_runner_cache_hits", 1)
+
+        real_dtype = self._jax_real_dtype()
+        param_batch = jnp.asarray(params, dtype=real_dtype)
+        exec_start = time.perf_counter() if self.collect_diagnostics else None
+        probs = runner(param_batch)
+        probs = jax.block_until_ready(probs)
+        if exec_start is not None:
+            self._diag_add("jax_execute_seconds", time.perf_counter() - exec_start)
+        self._diag_set("last_jax_device", _describe_jax_device(probs))
+        return np.asarray(jax.device_get(probs), dtype=np.float64)
+
+    def _jax_real_dtype(self) -> Any:
+        if jnp is None:
+            raise RuntimeError("jax backend requested but unavailable: jax unavailable")
+        return jnp.float64 if self.tensorcircuit_dtype == "complex128" else jnp.float32
+
+    def _jax_complex_dtype(self) -> Any:
+        if jnp is None:
+            raise RuntimeError("jax backend requested but unavailable: jax unavailable")
+        return (
+            jnp.complex128
+            if self.tensorcircuit_dtype == "complex128"
+            else jnp.complex64
+        )
+
+    def _build_jax_runner(
+        self,
+        gate_list: list[dict[str, Any]],
+        num_qubits: int,
+        batch_size: int,
+        param_count: int,
+    ) -> Any:
+        if jax is None or jnp is None:
+            raise RuntimeError("jax backend requested but unavailable: jax unavailable")
+
+        real_dtype = self._jax_real_dtype()
+        complex_dtype = self._jax_complex_dtype()
+        initial_state = jnp.zeros((2**num_qubits,), dtype=complex_dtype).at[0].set(
+            jnp.asarray(1.0 + 0.0j, dtype=complex_dtype)
+        )
+        imag_unit = jnp.asarray(1j, dtype=complex_dtype)
+        compiled_gates: list[tuple[str, Any, Any]] = []
+        param_offset = 0
+        for gate in gate_list:
+            gate_name = str(gate["name"])
+            if gate_name == "U3":
+                compiled_gates.append(
+                    ("U3", int(gate["act_on"][0]), int(param_offset))
+                )
+                param_offset += 3
+                continue
+            if gate_name == "CZ":
+                phase_mask = jnp.asarray(
+                    _cz_phase_mask(
+                        num_qubits,
+                        int(gate["act_on"][0]),
+                        int(gate["act_on"][1]),
+                        dtype=np.complex128,
+                    ),
+                    dtype=complex_dtype,
+                )
+                compiled_gates.append(("CZ", phase_mask, None))
+                continue
+            raise ValueError(f"Unsupported gate type in Exp2 estimator: {gate_name}")
+
+        def apply_single_qubit(state: Any, mat: Any, qubit: int) -> Any:
+            tensor = jnp.reshape(state, (2,) * num_qubits)
+            tensor = jnp.moveaxis(tensor, qubit, 0)
+            tensor = jnp.reshape(tensor, (2, -1))
+            top = (mat[0, 0] * tensor[0]) + (mat[0, 1] * tensor[1])
+            bottom = (mat[1, 0] * tensor[0]) + (mat[1, 1] * tensor[1])
+            tensor = jnp.stack([top, bottom], axis=0)
+            tensor = jnp.reshape(tensor, (2,) + (2,) * (num_qubits - 1))
+            tensor = jnp.moveaxis(tensor, 0, qubit)
+            return jnp.reshape(tensor, (-1,))
+
+        def u3_matrix(params: Any, offset: int) -> Any:
+            theta = jnp.asarray(params[offset], dtype=real_dtype)
+            phi = jnp.asarray(params[offset + 1], dtype=real_dtype)
+            lam = jnp.asarray(params[offset + 2], dtype=real_dtype)
+            c = jnp.cos(theta / 2.0).astype(complex_dtype)
+            s = jnp.sin(theta / 2.0).astype(complex_dtype)
+            exp_lam = jnp.exp(imag_unit * lam)
+            exp_phi = jnp.exp(imag_unit * phi)
+            exp_phi_lam = jnp.exp(imag_unit * (phi + lam))
+            return jnp.stack(
+                [
+                    jnp.stack([c, -(exp_lam * s)]),
+                    jnp.stack([exp_phi * s, exp_phi_lam * c]),
+                ]
+            )
+
+        def circuit_runner(params: Any) -> Any:
+            state = initial_state
+            for gate_name, gate_meta, maybe_offset in compiled_gates:
+                if gate_name == "U3":
+                    state = apply_single_qubit(
+                        state,
+                        u3_matrix(params, int(maybe_offset)),
+                        int(gate_meta),
+                    )
+                    continue
+                state = state * gate_meta
+            probs = jnp.real(state * jnp.conj(state))
+            probs = probs / jnp.sum(probs)
+            return probs.astype(real_dtype)
+
+        del batch_size, param_count
+        return jax.jit(jax.vmap(circuit_runner, in_axes=0))
 
     def _sample_probabilities_batch_tensorcircuit(
         self, gate_list: list[dict[str, Any]], num_qubits: int, seeds: np.ndarray
