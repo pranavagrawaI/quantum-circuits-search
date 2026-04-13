@@ -1,0 +1,24 @@
+{
+  "artifact_root": "artifacts/v0_q8_jax_full",
+  "qubits": [8],
+  "circuits_per_qubit": 500,
+  "target_accepted_pairs_total": 2667,
+  "m_tiers": [200, 500, 1000],
+  "gold_m": 5000,
+  "bootstrap_iters": 1000,
+  "gold_subset_size": 30,
+  "exp2_estimate_backend": "numpy",
+  "exp2_pair_backend": "jax",
+  "exp2_gold_backend": "jax",
+  "exp2_reaudit_backend": "jax",
+  "exp2_tensor_precision": "complex64",
+  "window_tiers_by_qubits": {
+    "8": [[3, 2], [3, 3], [4, 2], [4, 3]]
+  },
+  "window_gate_fraction_cap_by_qubits": {
+    "8": 0.25
+  },
+  "uncertain_retry_m_tiers_by_qubits": {
+    "8": [2000, 5000]
+  }
+}

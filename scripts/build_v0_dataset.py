@@ -4,6 +4,11 @@ import argparse
 import sys
 from pathlib import Path
 
+# Ensure repo root is importable when this script is executed directly.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from v0_dataset.config import V0Config
 from v0_dataset.pipeline import (
     initialize_manifest,
@@ -14,14 +19,10 @@ from v0_dataset.pipeline import (
     run_estimate_exp2,
     run_generate_circuits,
     run_gold_audit,
+    run_re_audit,
     run_split,
     validate_schema,
 )
-
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 
 def parse_args() -> argparse.Namespace:
@@ -38,6 +39,7 @@ def parse_args() -> argparse.Namespace:
             "build-pairs",
             "gold-audit",
             "baseline",
+            "re-audit",
             "validate",
             "run-all",
         ],
@@ -50,9 +52,9 @@ def parse_args() -> argparse.Namespace:
         help="Optional JSON file for V0Config overrides",
     )
     parser.add_argument(
-        "--artifact-root", type=str, default="artifacts/v0_exp2_ranking"
+        "--artifact-root", type=str, default=""
     )
-    parser.add_argument("--global-seed", type=int, default=20260307)
+    parser.add_argument("--global-seed", type=int, default=None)
     parser.add_argument(
         "--include-qubit-8", action="store_true", help="Enable qubit-8 for generation"
     )
@@ -65,8 +67,10 @@ def build_config(args: argparse.Namespace) -> V0Config:
     else:
         cfg = V0Config()
 
-    cfg.artifact_root = args.artifact_root
-    cfg.global_seed = int(args.global_seed)
+    if args.artifact_root:
+        cfg.artifact_root = str(args.artifact_root)
+    if args.global_seed is not None:
+        cfg.global_seed = int(args.global_seed)
     if args.include_qubit_8:
         cfg.include_qubit_8 = True
     return cfg
@@ -96,9 +100,12 @@ def main() -> int:
     elif args.command == "baseline":
         initialize_manifest(cfg)
         run_baseline(cfg)
+    elif args.command == "re-audit":
+        initialize_manifest(cfg)
+        run_re_audit(cfg)
     elif args.command == "validate":
-        circuits, pairs = load_both(cfg)
-        validate_schema(circuits, pairs)
+        circuits, ranking_pairs, equivalence_pairs = load_both(cfg)
+        validate_schema(circuits, ranking_pairs, equivalence_pairs)
         print("Schema validation passed.")
     elif args.command == "run-all":
         run_all(cfg)
