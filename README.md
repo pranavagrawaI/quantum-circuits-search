@@ -88,7 +88,18 @@ python scripts/build_v0_dataset.py run-all --config-json hard_mode.json
 ```
 
 The pipeline does not use `auto` backend selection. Use explicit `numpy`,
-`tensorcircuit`, or `hybrid` stage policies instead.
+`tensorcircuit`, `jax`, or `hybrid` stage policies instead.
+
+To force JAX on the expensive stages while leaving the cheap estimate stage on NumPy:
+
+```json
+{
+  "exp2_estimate_backend": "numpy",
+  "exp2_pair_backend": "jax",
+  "exp2_gold_backend": "jax",
+  "exp2_reaudit_backend": "jax"
+}
+```
 
 Benchmark Exp2 backends:
 

@@ -47,7 +47,51 @@ def _make_exp2_oracle(
         backend=cfg.exp2_backend_mode_for(stage),
         hybrid_min_qubits=cfg.exp2_hybrid_min_qubits,
         hybrid_min_m=cfg.exp2_hybrid_min_m,
+        tensorcircuit_dtype=cfg.exp2_tensor_precision,
     )
+
+
+def _exp2_runtime_diagnostics(oracle: Exp2Oracle) -> dict[str, Any]:
+    snapshot = oracle.diagnostics_snapshot()
+    keys = (
+        "backend_selected",
+        "probe_available",
+        "probe_reason",
+        "last_backend_device",
+        "tensor_probe_available",
+        "tensor_probe_reason",
+        "visible_gpus",
+        "selected_device",
+        "jax_probe_available",
+        "jax_probe_reason",
+        "jax_visible_devices",
+        "jax_selected_device",
+        "jax_default_platform",
+        "fallback_to_numpy_count",
+        "runner_build_count",
+        "runner_cache_hits",
+        "tensor_runner_build_count",
+        "tensor_runner_cache_hits",
+        "jax_runner_build_count",
+        "jax_runner_cache_hits",
+    )
+    return {str(key): snapshot.get(key) for key in keys}
+
+
+def _log_exp2_runtime(stage: str, oracle: Exp2Oracle) -> dict[str, Any]:
+    diagnostics = _exp2_runtime_diagnostics(oracle)
+    fields = [
+        f"backend_selected={diagnostics['backend_selected']}",
+        f"probe_available={diagnostics['probe_available']}",
+        f"probe_reason={diagnostics['probe_reason']}",
+        f"last_backend_device={diagnostics['last_backend_device']}",
+    ]
+    if diagnostics.get("jax_default_platform"):
+        fields.append(f"jax_default_platform={diagnostics['jax_default_platform']}")
+    if diagnostics.get("jax_selected_device"):
+        fields.append(f"jax_selected_device={diagnostics['jax_selected_device']}")
+    _log(f"{stage}: exp2_runtime_diagnostics " + " ".join(fields))
+    return diagnostics
 
 
 def _ensure_manifest_initialized(cfg: V0Config) -> None:
@@ -637,6 +681,7 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
     if not ranking_pairs.empty:
         g = ranking_pairs.groupby(["split", "num_qubits", "status"]).size()
         by_bucket = {f"{k[0]}_q{k[1]}_{k[2]}": int(v) for k, v in g.to_dict().items()}
+    runtime_diagnostics = _log_exp2_runtime("build-pairs", oracle)
 
     update_manifest(
         cfg.manifest_path,
@@ -661,6 +706,7 @@ def run_build_pairs(cfg: V0Config) -> pd.DataFrame:
                     "total_underfill": int(total_underfill),
                     "target_accepted_pairs_total": cfg.target_accepted_pairs_total,
                     "exp2_backend_policy": cfg.exp2_backend_policy_for("pairs"),
+                    "exp2_runtime_diagnostics": runtime_diagnostics,
                 }
             }
         },
@@ -876,6 +922,7 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
         f"q{int(q)}": oracle.seed_schedule(int(q), cfg.gold_m)
         for q in sorted(gold_df["num_qubits"].unique().tolist())
     }
+    runtime_diagnostics = _log_exp2_runtime("gold-audit", oracle)
 
     update_manifest(
         cfg.manifest_path,
@@ -894,6 +941,7 @@ def run_gold_audit(cfg: V0Config) -> pd.DataFrame:
                     "underfill_by_group": underfill_by_group,
                     "total_underfill": total_underfill,
                     "exp2_backend_policy": cfg.exp2_backend_policy_for("gold"),
+                    "exp2_runtime_diagnostics": runtime_diagnostics,
                     "seed_schedule": gold_seed_schedule,
                 }
             }
@@ -1304,6 +1352,7 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         f.write("\n".join(report_lines))
 
     write_parquet(pd.DataFrame(list(by_id.values())), cfg.circuits_path)
+    runtime_diagnostics = _log_exp2_runtime("re-audit", oracle)
     payload = {
         "completed_at": _utc_now(),
         "audited_pairs": int(len(ranking_pairs)),
@@ -1317,6 +1366,7 @@ def run_re_audit(cfg: V0Config) -> dict[str, Any]:
         "retry_accepted_by_group": retry_accepted_by_group,
         "retry_exhausted_by_group": retry_exhausted_by_group,
         "exp2_backend_policy": cfg.exp2_backend_policy_for("reaudit"),
+        "exp2_runtime_diagnostics": runtime_diagnostics,
         "report_path": str(cfg.re_audit_report_path),
     }
     update_manifest(cfg.manifest_path, {"stages": {"re-audit": payload}})

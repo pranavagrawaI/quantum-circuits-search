@@ -836,6 +836,20 @@ def build_group_artifacts(
         while accepted < int(target_accepts) and attempts < attempt_limit:
             anchor = anchors[attempts % len(anchors)]
             attempts += 1
+            if progress_hook is not None and attempts % 25 == 0:
+                diagnostics = (
+                    oracle.diagnostics_snapshot()
+                    if hasattr(oracle, "diagnostics_snapshot")
+                    else {}
+                )
+                progress_hook(
+                    f"ranking tier={tier_label} attempts={attempts} "
+                    f"accepted_total={accepted}/{int(target_accepts)} "
+                    f"uncertain_total={uncertain} "
+                    f"runner_builds={diagnostics.get('runner_build_count', 'n/a')} "
+                    f"runner_cache_hits={diagnostics.get('runner_cache_hits', 'n/a')} "
+                    f"last_backend_device={diagnostics.get('last_backend_device', 'n/a')}"
+                )
             anchor_gate_list = parse_gate_list(anchor["gate_list_json"])
             windows = enumerate_wire_convex_windows(
                 gate_list=anchor_gate_list,

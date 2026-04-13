@@ -17,7 +17,7 @@ def _json_stable(value: Any) -> Any:
 
 DEFAULT_GATE_COUNT_MIN = 8
 DEFAULT_GATE_COUNT_MAX = 40
-EXP2_BACKEND_MODES = {"numpy", "tensorcircuit", "hybrid"}
+EXP2_BACKEND_MODES = {"numpy", "tensorcircuit", "hybrid", "jax"}
 EXP2_TENSOR_PRECISIONS = {"complex128", "complex64"}
 
 

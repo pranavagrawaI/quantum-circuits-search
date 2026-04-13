@@ -157,6 +157,17 @@ def _run_case_once(
     return elapsed, mean_estimate, term_count
 
 
+def _numeric_diagnostics_delta(
+    before: dict[str, Any], after: dict[str, Any]
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, value in after.items():
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        out[key] = float(value) - float(before.get(key, 0.0))
+    return out
+
+
 def benchmark_case(
     backend: str,
     num_qubits: int,
@@ -193,7 +204,9 @@ def benchmark_case(
     elapsed_seconds: list[float] = []
     estimate_values: list[float] = []
     term_counts: list[int] = []
+    timed_diag_deltas: list[dict[str, float]] = []
     for idx in range(int(repeats)):
+        diag_before = oracle.diagnostics_snapshot()
         elapsed, estimate, term_count = _run_case_once(
             oracle=oracle,
             circuits=circuits,
@@ -201,11 +214,33 @@ def benchmark_case(
             m=int(m),
             tag_prefix=f"timed::{backend}::{num_qubits}::{m}::{idx}",
         )
+        diag_after = oracle.diagnostics_snapshot()
+        timed_diag_deltas.append(_numeric_diagnostics_delta(diag_before, diag_after))
         elapsed_seconds.append(float(elapsed))
         estimate_values.append(float(estimate))
         term_counts.append(int(term_count))
 
     diagnostics = oracle.diagnostics_snapshot()
+    mean_parameter_seconds = (
+        float(
+            statistics.mean(
+                delta.get("parameter_batch_seconds", 0.0)
+                for delta in timed_diag_deltas
+            )
+        )
+        if timed_diag_deltas
+        else 0.0
+    )
+    mean_backend_execute_seconds = (
+        float(
+            statistics.mean(
+                delta.get("backend_execute_seconds", 0.0)
+                for delta in timed_diag_deltas
+            )
+        )
+        if timed_diag_deltas
+        else 0.0
+    )
     out = {
         "backend": str(backend),
         "oracle_backend": str(oracle.backend_name),
@@ -230,9 +265,8 @@ def benchmark_case(
         "runner_build_count": int(diagnostics["runner_build_count"]),
         "runner_cache_hits": int(diagnostics["runner_cache_hits"]),
         "runner_build_seconds": float(diagnostics["runner_build_seconds"]),
-        "parameter_batch_seconds": float(diagnostics["parameter_batch_seconds"]),
-        "backend_execute_seconds": float(diagnostics["backend_execute_seconds"]),
-        "backend_exec_seconds": float(diagnostics["backend_execute_seconds"]),
+        "parameter_batch_seconds": mean_parameter_seconds,
+        "backend_execute_seconds": mean_backend_execute_seconds,
         "fallback_to_numpy_count": int(diagnostics["fallback_to_numpy_count"]),
         "last_backend_device": str(diagnostics["last_backend_device"]),
         "tensor_probe_available": bool(diagnostics["tensor_probe_available"]),

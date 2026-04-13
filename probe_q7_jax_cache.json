@@ -1,0 +1,24 @@
+{
+  "artifact_root": "artifacts/v0_probe_q7_jax_cache",
+  "qubits": [7],
+  "circuits_per_qubit": 120,
+  "target_accepted_pairs_total": 300,
+  "m_tiers": [200, 500, 1000],
+  "gold_m": 2000,
+  "bootstrap_iters": 300,
+  "gold_subset_size": 10,
+  "exp2_estimate_backend": "numpy",
+  "exp2_pair_backend": "jax",
+  "exp2_gold_backend": "jax",
+  "exp2_reaudit_backend": "jax",
+  "exp2_tensor_precision": "complex64",
+  "window_tiers_by_qubits": {
+    "7": [[3, 2], [3, 3], [4, 2]]
+  },
+  "window_gate_fraction_cap_by_qubits": {
+    "7": 0.25
+  },
+  "uncertain_retry_m_tiers_by_qubits": {
+    "7": [2000]
+  }
+}

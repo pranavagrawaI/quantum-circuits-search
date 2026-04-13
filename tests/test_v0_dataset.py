@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 import scripts.benchmark_exp2_backend as benchmark_module
+import scripts.merge_v0_dataset_shards as merge_shards_module
 from scripts.build_v0_dataset import build_config
 import v0_dataset.exp2 as exp2_module
 from v0_dataset.circuit import (
@@ -270,20 +271,23 @@ class BenchmarkOracleStub:
         self.tensorcircuit_dtype = str(tensorcircuit_dtype)
         self._cache: dict[tuple[str, int], dict[str, object]] = {}
         self.calls: list[tuple[str, int, int]] = []
+        self.build_signatures: set[tuple[tuple[str, tuple[int, ...]], ...]] = set()
         BenchmarkOracleStub.instances.append(self)
 
     def get_h_terms(self, circuit_id, gate_list, num_qubits, m):
         self.calls.append((str(circuit_id), int(num_qubits), int(m)))
+        self.build_signatures.add(
+            tuple(
+                (str(gate["name"]), tuple(int(q) for q in gate["act_on"]))
+                for gate in gate_list
+            )
+        )
         self._cache[(str(circuit_id), int(num_qubits))] = {"seen": True}
         return np.array([0.25] * (int(m) // 2), dtype=float)
 
     def diagnostics_snapshot(self):
-        build_count = len(
-            {
-                call[0].rsplit("::", 1)[0]
-                for call in self.calls
-            }
-        )
+        build_count = len(self.build_signatures)
+        total_calls = len(self.calls)
         return {
             "backend_requested": self.backend_name,
             "backend_selected": self.backend_name,
@@ -300,20 +304,20 @@ class BenchmarkOracleStub:
             "jax_default_platform": "gpu" if self.backend_name == "jax" else "",
             "tensorcircuit_dtype": self.tensorcircuit_dtype,
             "runner_build_count": build_count,
-            "runner_cache_hits": max(0, len(self.calls) - build_count),
-            "runner_build_seconds": 0.25,
+            "runner_cache_hits": max(0, total_calls - build_count),
+            "runner_build_seconds": 0.25 * build_count,
             "tensor_runner_build_count": build_count,
-            "tensor_runner_cache_hits": max(0, len(self.calls) - build_count),
-            "tensor_runner_build_seconds": 0.25,
+            "tensor_runner_cache_hits": max(0, total_calls - build_count),
+            "tensor_runner_build_seconds": 0.25 * build_count,
             "jax_runner_build_count": build_count if self.backend_name == "jax" else 0,
-            "jax_runner_cache_hits": max(0, len(self.calls) - build_count)
+            "jax_runner_cache_hits": max(0, total_calls - build_count)
             if self.backend_name == "jax"
             else 0,
-            "jax_runner_build_seconds": 0.25 if self.backend_name == "jax" else 0.0,
-            "parameter_batch_seconds": 0.5,
-            "backend_execute_seconds": 0.75,
-            "tensor_execute_seconds": 0.0 if self.backend_name == "jax" else 0.75,
-            "jax_execute_seconds": 0.75 if self.backend_name == "jax" else 0.0,
+            "jax_runner_build_seconds": (0.25 * build_count) if self.backend_name == "jax" else 0.0,
+            "parameter_batch_seconds": 0.5 * total_calls,
+            "backend_execute_seconds": 0.75 * total_calls,
+            "tensor_execute_seconds": 0.0 if self.backend_name == "jax" else (0.75 * total_calls),
+            "jax_execute_seconds": (0.75 * total_calls) if self.backend_name == "jax" else 0.0,
             "numpy_execute_seconds": 0.0,
             "fallback_to_numpy_count": 0,
             "last_tensor_device": "/device:GPU:0",
@@ -623,6 +627,26 @@ class V0DatasetTests(unittest.TestCase):
         self.assertEqual(loaded.uncertain_retry_m_tiers_for(5), [2000, 5000])
         self.assertEqual(loaded.exp2_backend_mode_for("pairs"), "hybrid")
 
+    def test_config_accepts_explicit_jax_stage_backends(self):
+        cfg = V0Config(
+            exp2_estimate_backend="numpy",
+            exp2_pair_backend="jax",
+            exp2_gold_backend="jax",
+            exp2_reaudit_backend="jax",
+        )
+        self.assertEqual(cfg.exp2_backend_mode_for("estimate"), "numpy")
+        self.assertEqual(cfg.exp2_backend_mode_for("pairs"), "jax")
+        self.assertEqual(cfg.exp2_backend_mode_for("gold"), "jax")
+        self.assertEqual(cfg.exp2_backend_mode_for("reaudit"), "jax")
+        self.assertEqual(cfg.exp2_backend_for("pairs", 9, 5000), "jax")
+        self.assertEqual(
+            cfg.exp2_backend_policy_for("pairs"),
+            {
+                "mode": "jax",
+                "tensor_precision": "complex128",
+            },
+        )
+
     def test_config_rejects_non_explicit_exp2_backend_modes(self):
         with self.assertRaises(ValueError):
             V0Config(exp2_pair_backend="auto")
@@ -790,6 +814,10 @@ class V0DatasetTests(unittest.TestCase):
             exp2_module._TENSORFLOW_GPU_PROBE_CACHE = None
             oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01)
         self.assertEqual(oracle.backend_name, "numpy")
+        diag = oracle.diagnostics_snapshot()
+        self.assertFalse(diag["probe_available"])
+        self.assertEqual(diag["probe_reason"], "numpy backend does not probe accelerators")
+        self.assertEqual(diag["last_backend_device"], "cpu")
 
     def test_tensorflow_gpu_probe_reports_no_visible_gpu(self):
         fake_tf = FakeTensorFlowProbe(visible_gpus=[], probe_device="/device:CPU:0")
@@ -833,7 +861,60 @@ class V0DatasetTests(unittest.TestCase):
         ):
             oracle = Exp2Oracle(base_seed=17, max_m=20, sigma=0.01, backend="hybrid")
         self.assertEqual(oracle.backend_name, "numpy")
-        self.assertFalse(oracle.diagnostics_snapshot()["tensor_probe_available"])
+        diag = oracle.diagnostics_snapshot()
+        self.assertFalse(diag["tensor_probe_available"])
+        self.assertFalse(diag["probe_available"])
+        self.assertEqual(diag["probe_reason"], "numpy backend does not probe accelerators")
+        self.assertEqual(diag["last_backend_device"], "cpu")
+
+    def test_exp2_hybrid_neutral_diagnostics_follow_selected_backend(self):
+        probe = TensorFlowGpuProbe(
+            available=True,
+            reason="ok",
+            visible_gpus=("/physical_device:GPU:0",),
+            selected_device="/device:GPU:0",
+        )
+        gate_list = [{"name": "U3", "act_on": [0], "parametric": True}]
+
+        class TensorOnlyHybridOracle(Exp2Oracle):
+            def _sample_probabilities_batch_tensorcircuit(self, gate_list, num_qubits, seeds):
+                self._diag_set("last_tensor_device", "/device:GPU:0")
+                return np.stack(
+                    [
+                        exp2_module._sample_probabilities_for_seed(
+                            gate_list, num_qubits, int(seed)
+                        )
+                        for seed in seeds
+                    ],
+                    axis=0,
+                )
+
+        with (
+            patch.object(exp2_module, "tc", object()),
+            patch.object(exp2_module, "tf", object()),
+            patch.object(exp2_module, "get_tensorflow_gpu_probe", return_value=probe),
+        ):
+            oracle = TensorOnlyHybridOracle(
+                base_seed=17,
+                max_m=4,
+                sigma=0.01,
+                backend="hybrid",
+                hybrid_min_qubits=1,
+                hybrid_min_m=4,
+            )
+            oracle.get_h_terms("hybrid_numpy", gate_list, 1, 2)
+            low_diag = oracle.diagnostics_snapshot()
+            oracle.get_h_terms("hybrid_tensor", gate_list, 1, 4)
+            high_diag = oracle.diagnostics_snapshot()
+
+        self.assertEqual(low_diag["backend_selected"], "numpy")
+        self.assertFalse(low_diag["probe_available"])
+        self.assertEqual(low_diag["probe_reason"], "numpy backend does not probe accelerators")
+        self.assertEqual(low_diag["last_backend_device"], "cpu")
+        self.assertEqual(high_diag["backend_selected"], "tensorcircuit")
+        self.assertTrue(high_diag["probe_available"])
+        self.assertEqual(high_diag["probe_reason"], "ok")
+        self.assertEqual(high_diag["last_backend_device"], "/device:GPU:0")
 
     def test_exp2_tensorcircuit_backend_raises_when_gpu_probe_fails(self):
         probe = TensorFlowGpuProbe(
@@ -1110,6 +1191,8 @@ class V0DatasetTests(unittest.TestCase):
         oracle.get_h_terms("tiered", gate_list, 4, 40)
 
         self.assertEqual(oracle.batch_sizes, [20, 20])
+        self.assertNotIn("x_samples", oracle._cache[("tiered", 4)])
+        self.assertEqual(len(oracle._cache[("tiered", 4)]["h_terms"]), 20)
 
     def test_exp2_hybrid_backend_switches_on_requested_tier(self):
         gate_list = [
@@ -1420,23 +1503,33 @@ class V0DatasetTests(unittest.TestCase):
         exp2_module.jax is not None and exp2_module.jnp is not None,
         "jax backend unavailable",
     )
-    def test_exp2_jax_runner_cache_reuses_same_signature_and_shape(self):
-        gate_list = [{"name": "U3", "act_on": [0], "parametric": True}]
+    def test_exp2_jax_runner_cache_reuses_same_padded_shape(self):
+        gate_list_a = [
+            {"name": "U3", "act_on": [0], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+        ]
+        gate_list_b = [
+            {"name": "U3", "act_on": [1], "parametric": True},
+            {"name": "CZ", "act_on": [0, 1], "parametric": False},
+        ]
 
         class CacheTrackingOracle(Exp2Oracle):
             def __init__(self, *args, **kwargs) -> None:
                 super().__init__(*args, **kwargs)
                 self.build_calls: list[tuple[int, int, int]] = []
 
-            def _build_jax_runner(self, gate_list, num_qubits, batch_size, param_count):
+            def _build_jax_generic_runner(
+                self, num_qubits, padded_gate_count, batch_size
+            ):
                 self.build_calls.append(
-                    (int(num_qubits), int(batch_size), int(param_count))
+                    (int(num_qubits), int(padded_gate_count), int(batch_size))
                 )
 
-                def runner(param_batch):
+                def runner(op_codes, q0, q1, param_offsets, param_batch):
                     batch = len(param_batch)
                     return np.tile(
-                        np.array([[0.6, 0.4]], dtype=np.float64), (batch, 1)
+                        np.array([[0.6, 0.2, 0.1, 0.1]], dtype=np.float64),
+                        (batch, 1),
                     )
 
                 return runner
@@ -1449,12 +1542,12 @@ class V0DatasetTests(unittest.TestCase):
             collect_diagnostics=True,
         )
 
-        oracle.get_h_terms("jax_cache_a", gate_list, 1, 2)
-        oracle.get_h_terms("jax_cache_b", gate_list, 1, 2)
-        oracle.get_h_terms("jax_cache_c", gate_list, 1, 4)
+        oracle.get_h_terms("jax_cache_a", gate_list_a, 2, 2)
+        oracle.get_h_terms("jax_cache_b", gate_list_b, 2, 2)
+        oracle.get_h_terms("jax_cache_c", gate_list_a, 2, 4)
         diag = oracle.diagnostics_snapshot()
 
-        self.assertEqual(oracle.build_calls, [(1, 2, 3), (1, 4, 3)])
+        self.assertEqual(oracle.build_calls, [(2, 2, 2), (2, 2, 4)])
         self.assertEqual(diag["jax_runner_build_count"], 2)
         self.assertEqual(diag["runner_build_count"], 2)
         self.assertGreaterEqual(diag["jax_runner_cache_hits"], 1)
@@ -1497,7 +1590,8 @@ class V0DatasetTests(unittest.TestCase):
         self.assertIn("tensor_runner_build_seconds", row)
         self.assertIn("parameter_batch_seconds", row)
         self.assertIn("backend_execute_seconds", row)
-        self.assertIn("backend_exec_seconds", row)
+        self.assertGreater(row["parameter_batch_seconds"], 0.0)
+        self.assertGreater(row["backend_execute_seconds"], 0.0)
         self.assertEqual(BenchmarkOracleStub.instances[-1].tensorcircuit_dtype, "complex64")
 
     def test_benchmark_many_circuits_case_uses_requested_count(self):
@@ -1562,6 +1656,9 @@ class V0DatasetTests(unittest.TestCase):
         self.assertIn("runner_build_count", row)
         self.assertIn("runner_cache_hits", row)
         self.assertIn("backend_execute_seconds", row)
+        self.assertGreater(row["runner_build_seconds"], 0.0)
+        self.assertGreater(row["parameter_batch_seconds"], 0.0)
+        self.assertGreater(row["backend_execute_seconds"], 0.0)
 
     def test_benchmark_parse_args_accepts_jax_backend(self):
         with patch("sys.argv", ["benchmark_exp2_backend.py", "--backends", "jax"]):
@@ -1692,6 +1789,18 @@ class V0DatasetTests(unittest.TestCase):
             self.assertIn("retry_accepted_by_group", build_pairs_stage)
             self.assertIn("retry_exhausted_by_group", build_pairs_stage)
             self.assertEqual(
+                build_pairs_stage["exp2_runtime_diagnostics"]["backend_selected"],
+                "numpy",
+            )
+            self.assertEqual(
+                build_pairs_stage["exp2_runtime_diagnostics"]["last_backend_device"],
+                "cpu",
+            )
+            self.assertIn(
+                "probe_reason",
+                build_pairs_stage["exp2_runtime_diagnostics"],
+            )
+            self.assertEqual(
                 build_pairs_stage["exp2_backend_policy"],
                 {
                     "mode": "hybrid",
@@ -1775,6 +1884,96 @@ class V0DatasetTests(unittest.TestCase):
                     "tensorcircuit_min_m": 5000,
                 },
             )
+            self.assertEqual(
+                manifest["stages"]["gold-audit"]["exp2_runtime_diagnostics"][
+                    "backend_selected"
+                ],
+                "numpy",
+            )
+            self.assertEqual(
+                manifest["stages"]["gold-audit"]["exp2_runtime_diagnostics"][
+                    "last_backend_device"
+                ],
+                "cpu",
+            )
+            self.assertEqual(
+                manifest["stages"]["re-audit"]["exp2_runtime_diagnostics"][
+                    "backend_selected"
+                ],
+                "numpy",
+            )
+            self.assertEqual(
+                manifest["stages"]["re-audit"]["exp2_runtime_diagnostics"][
+                    "last_backend_device"
+                ],
+                "cpu",
+            )
+
+    def test_merge_v0_dataset_shards_produces_valid_merged_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            shard_q4 = V0Config(
+                artifact_root=str(Path(td) / "q4"),
+                qubits=[4],
+                circuits_per_qubit=16,
+                m_tiers=[20, 40],
+                gold_m=60,
+                bootstrap_iters=100,
+                target_accepted_pairs_total=6,
+                gold_subset_size=4,
+                global_seed=101,
+                window_tiers_by_qubits={},
+                window_gate_fraction_cap_by_qubits={},
+                uncertain_retry_m_tiers_by_qubits={},
+            )
+            shard_q5 = V0Config(
+                artifact_root=str(Path(td) / "q5"),
+                qubits=[5],
+                circuits_per_qubit=16,
+                m_tiers=[20, 40],
+                gold_m=60,
+                bootstrap_iters=100,
+                target_accepted_pairs_total=6,
+                gold_subset_size=4,
+                global_seed=202,
+                window_tiers_by_qubits={},
+                window_gate_fraction_cap_by_qubits={},
+                uncertain_retry_m_tiers_by_qubits={},
+            )
+
+            for cfg in (shard_q4, shard_q5):
+                run_generate_circuits(cfg)
+                run_estimate_exp2(cfg)
+                run_split(cfg)
+                run_build_pairs(cfg)
+                run_gold_audit(cfg)
+
+            merged_root = Path(td) / "merged"
+            summary = merge_shards_module.merge_artifact_roots(
+                artifact_roots=[shard_q4.artifact_dir, shard_q5.artifact_dir],
+                output_root=merged_root,
+            )
+
+            circuits = read_parquet(merged_root / "circuits.parquet")
+            ranking_pairs = read_parquet(merged_root / "ranking_pairs.parquet")
+            equivalence_pairs = read_parquet(merged_root / "equivalence_pairs.parquet")
+            gold_subset = read_parquet(merged_root / "gold_subset.parquet")
+            validate_schema(circuits, ranking_pairs, equivalence_pairs)
+
+            self.assertEqual(summary["circuits_total"], int(len(circuits)))
+            self.assertEqual(summary["ranking_pairs_total"], int(len(ranking_pairs)))
+            self.assertEqual(
+                summary["equivalence_pairs_total"], int(len(equivalence_pairs))
+            )
+            self.assertEqual(summary["gold_subset_size"], int(len(gold_subset)))
+            self.assertEqual(set(circuits["num_qubits"].astype(int).unique()), {4, 5})
+            self.assertEqual(len(gold_subset), 8)
+
+            manifest = load_manifest(merged_root / "manifest.json")
+            self.assertEqual(
+                sorted(stage for stage in manifest["stages"].keys()),
+                ["merge-shards"],
+            )
+            self.assertEqual(len(manifest["merged_from"]), 2)
 
 
 if __name__ == "__main__":
