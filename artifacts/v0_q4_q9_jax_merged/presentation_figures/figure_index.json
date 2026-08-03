@@ -1,0 +1,47 @@
+{
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "figures": [
+    {
+      "name": "01_expressibility_concept",
+      "description": "Quantum expressibility concept",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/01_expressibility_concept.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/01_expressibility_concept.svg"
+    },
+    {
+      "name": "02_dataset_pipeline",
+      "description": "Dataset construction pipeline",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/02_dataset_pipeline.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/02_dataset_pipeline.svg"
+    },
+    {
+      "name": "03_dataset_splits",
+      "description": "Dataset split counts",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/03_dataset_splits.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/03_dataset_splits.svg"
+    },
+    {
+      "name": "04_rlc_dag_schematic",
+      "description": "Circuit to RLC-DAG schematic",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/04_rlc_dag_schematic.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/04_rlc_dag_schematic.svg"
+    },
+    {
+      "name": "05_ablation_sweep",
+      "description": "Ablation sweep",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/05_ablation_sweep.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/05_ablation_sweep.svg"
+    },
+    {
+      "name": "06_main_result",
+      "description": "Main mixed-split result",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/06_main_result.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/06_main_result.svg"
+    },
+    {
+      "name": "07_q_holdout_result",
+      "description": "Q-holdout result",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures/07_q_holdout_result.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures/07_q_holdout_result.svg"
+    }
+  ]
+}

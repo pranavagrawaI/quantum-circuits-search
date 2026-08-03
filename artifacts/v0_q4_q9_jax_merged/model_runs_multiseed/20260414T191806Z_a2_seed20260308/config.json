@@ -1,0 +1,21 @@
+{
+  "ablation": "a2",
+  "amp": true,
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "batch_size": 256,
+  "device": "auto",
+  "dropout": 0.1,
+  "epochs": 50,
+  "eval_batch_size": 512,
+  "heads": 4,
+  "hidden_dim": 128,
+  "layers": 3,
+  "lr": 0.0003,
+  "num_workers": 0,
+  "resume": "none",
+  "run_dir": "",
+  "run_root": "artifacts/v0_q4_q9_jax_merged/model_runs_multiseed",
+  "seed": 20260308,
+  "shuffle_train_labels_seed": -1,
+  "weight_decay": 0.0001
+}

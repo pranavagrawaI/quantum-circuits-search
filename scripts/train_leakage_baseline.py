@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from v0_dataset.io import ensure_dir, read_parquet
+from v0_dataset.splits import apply_ranking_pair_split_mode
 
 
 PAIR_FEATURES = [
@@ -80,6 +81,12 @@ def parse_args() -> argparse.Namespace:
         "--include-uncertain",
         action="store_true",
         help="Include non-accepted pairs. Default is accepted-only.",
+    )
+    parser.add_argument(
+        "--split-mode",
+        choices=["pair", "q-holdout"],
+        default="pair",
+        help="pair uses ranking_pairs split; q-holdout trains q4-q7, validates q8, tests q9.",
     )
     parser.add_argument(
         "--output",
@@ -159,7 +166,7 @@ def _join_scalar_deltas(
 
 
 def _load_training_frame(
-    artifact_root: Path, feature_set: str, accepted_only: bool
+    artifact_root: Path, feature_set: str, accepted_only: bool, split_mode: str
 ) -> tuple[pd.DataFrame, list[str]]:
     pairs = read_parquet(artifact_root / "ranking_pairs.parquet")
     circuits = read_parquet(artifact_root / "circuits.parquet")
@@ -169,6 +176,7 @@ def _load_training_frame(
         df = df[df["status"] == "accepted"].copy()
     if df.empty:
         raise RuntimeError("No ranking pairs remain after filtering.")
+    df = apply_ranking_pair_split_mode(df, split_mode)
 
     missing_pair = sorted(set(PAIR_FEATURES) - set(df.columns))
     if missing_pair:
@@ -191,6 +199,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         artifact_root=artifact_root,
         feature_set=args.feature_set,
         accepted_only=not args.include_uncertain,
+        split_mode=args.split_mode,
     )
     artifact_row_counts = _artifact_row_counts(artifact_root)
     required = ["split", "num_qubits", "label", *feature_cols]
@@ -209,6 +218,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "artifact_root": str(artifact_root),
         "artifact_row_counts": artifact_row_counts,
         "accepted_only": not args.include_uncertain,
+        "split_mode": args.split_mode,
         "feature_set": args.feature_set,
         "feature_columns": feature_cols,
         "model": args.model,
@@ -235,13 +245,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         Path(args.output)
         if args.output
         else artifact_root
-        / f"leakage_baseline_{args.feature_set}_{args.model}_metrics.json"
+        / _default_output_name(args.split_mode, args.feature_set, args.model)
     )
     results["output"] = str(output)
     ensure_dir(output.parent)
     with open(output, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, sort_keys=True)
     return results
+
+
+def _default_output_name(split_mode: str, feature_set: str, model: str) -> str:
+    prefix = "leakage_baseline" if split_mode == "pair" else f"leakage_baseline_{split_mode}"
+    return f"{prefix}_{feature_set}_{model}_metrics.json"
 
 
 def main() -> int:

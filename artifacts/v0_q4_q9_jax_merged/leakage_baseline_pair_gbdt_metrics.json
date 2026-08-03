@@ -1,0 +1,155 @@
+{
+  "accepted_only": true,
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "artifact_row_counts": {
+    "circuits.parquet": 37824,
+    "equivalence_pairs.parquet": 3000,
+    "gold_subset.parquet": 180,
+    "ranking_pairs.parquet": 31824
+  },
+  "by_split": {
+    "test": {
+      "accuracy": 0.6029045643153527,
+      "auroc": 0.5925731966053749,
+      "pairs": 2410,
+      "positive_labels": 1010
+    },
+    "train": {
+      "accuracy": 0.6202678571428571,
+      "auroc": 0.5812929225406069,
+      "pairs": 11200,
+      "positive_labels": 4417
+    },
+    "val": {
+      "accuracy": 0.597489539748954,
+      "auroc": 0.563664568153156,
+      "pairs": 2390,
+      "positive_labels": 977
+    }
+  },
+  "by_split_q": {
+    "test": {
+      "q4": {
+        "accuracy": 0.6345679012345679,
+        "auroc": 0.6260054984217494,
+        "pairs": 405,
+        "positive_labels": 161
+      },
+      "q5": {
+        "accuracy": 0.55,
+        "auroc": 0.5795997498436523,
+        "pairs": 400,
+        "positive_labels": 195
+      },
+      "q6": {
+        "accuracy": 0.6075,
+        "auroc": 0.5772448769436722,
+        "pairs": 400,
+        "positive_labels": 166
+      },
+      "q7": {
+        "accuracy": 0.6121951219512195,
+        "auroc": 0.5887594583831143,
+        "pairs": 410,
+        "positive_labels": 162
+      },
+      "q8": {
+        "accuracy": 0.6278481012658228,
+        "auroc": 0.612855845751215,
+        "pairs": 395,
+        "positive_labels": 158
+      },
+      "q9": {
+        "accuracy": 0.585,
+        "auroc": 0.5705690681444993,
+        "pairs": 400,
+        "positive_labels": 168
+      }
+    },
+    "train": {
+      "q4": {
+        "accuracy": 0.6448848419925013,
+        "auroc": 0.6085641477678505,
+        "pairs": 1867,
+        "positive_labels": 668
+      },
+      "q5": {
+        "accuracy": 0.6411355115158007,
+        "auroc": 0.6149277329350148,
+        "pairs": 1867,
+        "positive_labels": 744
+      },
+      "q6": {
+        "accuracy": 0.6168274383708467,
+        "auroc": 0.585358254707972,
+        "pairs": 1866,
+        "positive_labels": 752
+      },
+      "q7": {
+        "accuracy": 0.630843632455669,
+        "auroc": 0.5656927525532176,
+        "pairs": 1861,
+        "positive_labels": 700
+      },
+      "q8": {
+        "accuracy": 0.5849358974358975,
+        "auroc": 0.5600474344896896,
+        "pairs": 1872,
+        "positive_labels": 808
+      },
+      "q9": {
+        "accuracy": 0.6031065881092662,
+        "auroc": 0.5598739068537726,
+        "pairs": 1867,
+        "positive_labels": 745
+      }
+    },
+    "val": {
+      "q4": {
+        "accuracy": 0.6126582278481013,
+        "auroc": 0.5708961270458597,
+        "pairs": 395,
+        "positive_labels": 153
+      },
+      "q5": {
+        "accuracy": 0.6025,
+        "auroc": 0.5642424242424242,
+        "pairs": 400,
+        "positive_labels": 165
+      },
+      "q6": {
+        "accuracy": 0.5875,
+        "auroc": 0.5949046370094981,
+        "pairs": 400,
+        "positive_labels": 173
+      },
+      "q7": {
+        "accuracy": 0.6025316455696202,
+        "auroc": 0.5254827737546632,
+        "pairs": 395,
+        "positive_labels": 147
+      },
+      "q8": {
+        "accuracy": 0.585,
+        "auroc": 0.5854168767012804,
+        "pairs": 400,
+        "positive_labels": 182
+      },
+      "q9": {
+        "accuracy": 0.595,
+        "auroc": 0.5335246782522084,
+        "pairs": 400,
+        "positive_labels": 157
+      }
+    }
+  },
+  "feature_columns": [
+    "delta_gate_count",
+    "delta_two_qubit_count",
+    "delta_depth"
+  ],
+  "feature_set": "pair",
+  "model": "gbdt",
+  "output": "artifacts/v0_q4_q9_jax_merged/leakage_baseline_pair_gbdt_metrics.json",
+  "train_pairs": 11200
+}

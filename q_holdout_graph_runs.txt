@@ -1,0 +1,23 @@
+for seed in 20260307 20260308 20260309; do
+  .venv/bin/python scripts/train_graph_ranker.py \
+    --artifact-root artifacts/v0_q4_q9_jax_merged \
+    --run-root artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout \
+    --split-mode q-holdout \
+    --ablation a2 \
+    --device auto \
+    --epochs 50 \
+    --batch-size 256 \
+    --eval-batch-size 512 \
+    --hidden-dim 128 \
+    --layers 3 \
+    --heads 4 \
+    --lr 3e-4 \
+    --seed "$seed" \
+    --amp
+done
+
+.venv/bin/python scripts/summarize_graph_runs.py \
+  artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout \
+  --output-csv artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout/summary.csv \
+  --aggregate-csv artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout/summary_aggregate.csv \
+  --output-md artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout/summary.md

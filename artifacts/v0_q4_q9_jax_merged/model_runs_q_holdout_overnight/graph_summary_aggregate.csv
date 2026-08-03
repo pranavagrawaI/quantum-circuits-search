@@ -1,0 +1,4 @@
+split_mode,ablation,label_mode,lr,runs,completed_runs,seeds,final_val_auroc_mean,final_val_auroc_std,best_val_auroc_mean,best_val_auroc_std,final_test_auroc_mean,final_test_auroc_std,best_test_auroc_mean,best_test_auroc_std,best_val_q8_auroc_mean,best_val_q8_auroc_std,best_test_q9_auroc_mean,best_test_q9_auroc_std,delta_best_test_vs_joined_gbdt_mean,delta_best_test_vs_shuffle_mean_mean
+q-holdout,a0,true_labels,0.000000,1,1,20260307,0.492436,0.000000,0.492436,0.000000,0.530598,0.000000,0.530598,0.000000,0.492436,0.000000,0.530598,0.000000,-0.182898,-0.015598
+q-holdout,a0,true_labels,0.000300,3,3,"20260307,20260308,20260309",0.764077,0.058901,0.764326,0.058772,0.757885,0.066323,0.757658,0.066554,0.764326,0.058772,0.757658,0.066554,0.044162,0.211463
+q-holdout,a2,shuffled_train_labels,0.000300,3,3,"20260307,20260308,20260309",0.645404,0.023605,0.688877,0.037496,0.646981,0.034453,0.680676,0.052157,0.688877,0.037496,0.680676,0.052157,-0.032819,0.134481

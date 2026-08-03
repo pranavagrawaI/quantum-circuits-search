@@ -1,0 +1,58 @@
+{
+  "figures": [
+    {
+      "name": "01_expressibility_intuition",
+      "description": "Low vs high expressibility intuition",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/01_expressibility_intuition.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/01_expressibility_intuition.svg"
+    },
+    {
+      "name": "02_cost_explosion",
+      "description": "State-dimension cost explosion",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/02_cost_explosion.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/02_cost_explosion.svg"
+    },
+    {
+      "name": "03_pairwise_supervision",
+      "description": "Absolute vs pairwise supervision",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/03_pairwise_supervision.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/03_pairwise_supervision.svg"
+    },
+    {
+      "name": "04_dataset_pipeline",
+      "description": "Dataset construction pipeline",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/04_dataset_pipeline.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/04_dataset_pipeline.svg"
+    },
+    {
+      "name": "05_dag_representation",
+      "description": "Circuit to DAG representation",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/05_dag_representation.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/05_dag_representation.svg"
+    },
+    {
+      "name": "06_main_result",
+      "description": "Main result chart",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/06_main_result.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/06_main_result.svg"
+    },
+    {
+      "name": "07_controls",
+      "description": "Controls chart",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/07_controls.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/07_controls.svg"
+    },
+    {
+      "name": "08_q_holdout",
+      "description": "Q-holdout chart",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/08_q_holdout.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/08_q_holdout.svg"
+    },
+    {
+      "name": "09_lightcone_intuition",
+      "description": "Optional lightcone intuition",
+      "png": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/09_lightcone_intuition.png",
+      "svg": "artifacts/v0_q4_q9_jax_merged/presentation_figures_final/09_lightcone_intuition.svg"
+    }
+  ]
+}

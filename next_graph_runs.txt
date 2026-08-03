@@ -1,0 +1,18 @@
+for ablation in a2 a3; do
+  for seed in 20260307 20260308 20260309; do
+    .venv/bin/python scripts/train_graph_ranker.py \
+      --artifact-root artifacts/v0_q4_q9_jax_merged \
+      --run-root artifacts/v0_q4_q9_jax_merged/model_runs_multiseed \
+      --ablation "$ablation" \
+      --device auto \
+      --epochs 50 \
+      --batch-size 256 \
+      --eval-batch-size 512 \
+      --hidden-dim 128 \
+      --layers 3 \
+      --heads 4 \
+      --lr 3e-4 \
+      --seed "$seed" \
+      --amp
+  done
+done

@@ -1,0 +1,47 @@
+{
+  "artifact_file_stats": {
+    "circuits.parquet": {
+      "mtime_ns": 1775991053293405885,
+      "size": 579932260
+    },
+    "equivalence_pairs.parquet": {
+      "mtime_ns": 1775991053480405875,
+      "size": 88636
+    },
+    "gold_subset.parquet": {
+      "mtime_ns": 1775991053480405875,
+      "size": 11559
+    },
+    "ranking_pairs.parquet": {
+      "mtime_ns": 1775991053476739208,
+      "size": 4249611
+    }
+  },
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "cache_format": "pickle_graph_record_v1",
+  "circuit_frame_signature": {
+    "circuit_id_hash": "5f6af160519ad01f9f9cb30caf0eb51296546246289c57255363eac278e1e1c6",
+    "count": 37824
+  },
+  "feature_schema": {
+    "ablation": "a4",
+    "feature_dim": 10,
+    "feature_names": [
+      "is_u3",
+      "is_cz",
+      "in_degree_norm",
+      "out_degree_norm",
+      "lightcone_qubits_norm",
+      "merge_flag",
+      "cz_distance_adjacent",
+      "cz_distance_near",
+      "cz_distance_medium",
+      "cz_distance_far"
+    ],
+    "lightcone_clip": 8.0,
+    "lightcone_hops": 3,
+    "max_spd_bucket": 8,
+    "unreachable_spd_bucket": 9
+  },
+  "feature_schema_hash": "8045670807c7f164"
+}

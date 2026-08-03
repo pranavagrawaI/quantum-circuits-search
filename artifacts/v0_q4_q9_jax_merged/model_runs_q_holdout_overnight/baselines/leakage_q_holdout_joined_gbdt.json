@@ -1,0 +1,97 @@
+{
+  "accepted_only": true,
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "artifact_row_counts": {
+    "circuits.parquet": 37824,
+    "equivalence_pairs.parquet": 3000,
+    "gold_subset.parquet": 180,
+    "ranking_pairs.parquet": 31824
+  },
+  "by_split": {
+    "test": {
+      "accuracy": 0.6449193850768654,
+      "auroc": 0.6677739804188929,
+      "pairs": 2667,
+      "positive_labels": 1070
+    },
+    "train": {
+      "accuracy": 0.6941683855240952,
+      "auroc": 0.738679840355565,
+      "pairs": 10666,
+      "positive_labels": 4186
+    },
+    "val": {
+      "accuracy": 0.6527934008248969,
+      "auroc": 0.6811419464942322,
+      "pairs": 2667,
+      "positive_labels": 1148
+    }
+  },
+  "by_split_q": {
+    "test": {
+      "q9": {
+        "accuracy": 0.6449193850768654,
+        "auroc": 0.6677739804188929,
+        "pairs": 2667,
+        "positive_labels": 1070
+      }
+    },
+    "train": {
+      "q4": {
+        "accuracy": 0.7007874015748031,
+        "auroc": 0.7404020136945737,
+        "pairs": 2667,
+        "positive_labels": 982
+      },
+      "q5": {
+        "accuracy": 0.697787776527934,
+        "auroc": 0.7539317853069627,
+        "pairs": 2667,
+        "positive_labels": 1104
+      },
+      "q6": {
+        "accuracy": 0.6920480120030007,
+        "auroc": 0.7382517858961489,
+        "pairs": 2666,
+        "positive_labels": 1091
+      },
+      "q7": {
+        "accuracy": 0.686046511627907,
+        "auroc": 0.7214011733864143,
+        "pairs": 2666,
+        "positive_labels": 1009
+      }
+    },
+    "val": {
+      "q8": {
+        "accuracy": 0.6527934008248969,
+        "auroc": 0.6811419464942322,
+        "pairs": 2667,
+        "positive_labels": 1148
+      }
+    }
+  },
+  "feature_columns": [
+    "delta_num_qubits",
+    "delta_gate_count",
+    "delta_depth",
+    "delta_single_qubit_count",
+    "delta_two_qubit_count",
+    "delta_dag_nodes",
+    "delta_dag_edges",
+    "delta_dag_density",
+    "delta_dag_in_degree_mean_norm",
+    "delta_dag_in_degree_max_norm",
+    "delta_dag_out_degree_mean_norm",
+    "delta_dag_out_degree_max_norm",
+    "delta_layer_width_mean_norm",
+    "delta_layer_width_max_norm",
+    "delta_path_depth_mean_norm",
+    "delta_path_depth_std_norm"
+  ],
+  "feature_set": "joined",
+  "model": "gbdt",
+  "output": "artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout_overnight/baselines/leakage_q_holdout_joined_gbdt.json",
+  "split_mode": "q-holdout",
+  "train_pairs": 10666
+}

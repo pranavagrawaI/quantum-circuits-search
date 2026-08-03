@@ -1,0 +1,183 @@
+{
+  "artifact_file_stats": {
+    "circuits.parquet": {
+      "mtime_ns": 1775991053293405885,
+      "size": 579932260
+    },
+    "equivalence_pairs.parquet": {
+      "mtime_ns": 1775991053480405875,
+      "size": 88636
+    },
+    "gold_subset.parquet": {
+      "mtime_ns": 1775991053480405875,
+      "size": 11559
+    },
+    "ranking_pairs.parquet": {
+      "mtime_ns": 1775991053476739208,
+      "size": 4249611
+    }
+  },
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "completed_at": "2026-04-14T20:05:54.124843+00:00",
+  "config": {
+    "ablation": "a2",
+    "amp": true,
+    "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+    "batch_size": 256,
+    "device": "cuda",
+    "dropout": 0.1,
+    "epochs": 50,
+    "eval_batch_size": 512,
+    "heads": 4,
+    "hidden_dim": 128,
+    "layers": 3,
+    "lr": 0.0003,
+    "num_workers": 0,
+    "resume": "none",
+    "run_dir": "",
+    "run_root": "artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout_cuda",
+    "seed": 20260308,
+    "shuffle_train_labels_seed": -1,
+    "split_mode": "q-holdout",
+    "weight_decay": 0.0001
+  },
+  "created_at": "2026-04-14T20:03:06.222621+00:00",
+  "dataset": {
+    "accepted_by_split": {
+      "test": 2667,
+      "train": 10666,
+      "val": 2667
+    },
+    "accepted_by_split_q": {
+      "test_q9": 2667,
+      "train_q4": 2667,
+      "train_q5": 2667,
+      "train_q6": 2666,
+      "train_q7": 2666,
+      "val_q8": 2667
+    },
+    "row_counts": {
+      "accepted_ranking_pairs": 16000,
+      "circuits.parquet": 37824,
+      "ranking_pairs.parquet": 31824
+    }
+  },
+  "device": {
+    "cuda_available": true,
+    "cuda_version": "12.8",
+    "device": "cuda",
+    "git_commit": "b91192c13fc281c976ec1e62c0437544012ed21a",
+    "git_dirty": true,
+    "gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    "gpu_vram_gb": 7.96,
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3 (main, Mar  3 2026, 12:15:18) [GCC 13.3.0]",
+    "torch": "2.11.0+cu128"
+  },
+  "environment": {
+    "cuda_available": true,
+    "cuda_version": "12.8",
+    "git_commit": "b91192c13fc281c976ec1e62c0437544012ed21a",
+    "git_dirty": true,
+    "gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    "gpu_vram_gb": 7.96,
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3 (main, Mar  3 2026, 12:15:18) [GCC 13.3.0]",
+    "torch": "2.11.0+cu128"
+  },
+  "feature_schema": {
+    "ablation": "a2",
+    "feature_dim": 5,
+    "feature_names": [
+      "is_u3",
+      "is_cz",
+      "in_degree_norm",
+      "out_degree_norm",
+      "lightcone_qubits_norm"
+    ],
+    "lightcone_clip": 8.0,
+    "lightcone_hops": 3,
+    "max_spd_bucket": 8,
+    "unreachable_spd_bucket": 9
+  },
+  "feature_schema_hash": "91964328fbd1675b",
+  "last_metrics": {
+    "best_val_auroc": 0.8498381706284851,
+    "by_split": {
+      "test": {
+        "accuracy": 0.7690288713910761,
+        "auroc": 0.8499236301710568,
+        "pairs": 2667,
+        "positive_labels": 1070
+      },
+      "train": {
+        "accuracy": 0.7866116632289518,
+        "auroc": 0.8779683380226859,
+        "pairs": 10666,
+        "positive_labels": 4186
+      },
+      "val": {
+        "accuracy": 0.771278590176228,
+        "auroc": 0.8496242714237543,
+        "pairs": 2667,
+        "positive_labels": 1148
+      }
+    },
+    "by_split_q": {
+      "test": {
+        "q9": {
+          "accuracy": 0.7690288713910761,
+          "auroc": 0.8499236301710568,
+          "pairs": 2667,
+          "positive_labels": 1070
+        }
+      },
+      "train": {
+        "q4": {
+          "accuracy": 0.78177727784027,
+          "auroc": 0.8770126369608442,
+          "pairs": 2667,
+          "positive_labels": 982
+        },
+        "q5": {
+          "accuracy": 0.78177727784027,
+          "auroc": 0.8775504881916049,
+          "pairs": 2667,
+          "positive_labels": 1104
+        },
+        "q6": {
+          "accuracy": 0.7794448612153039,
+          "auroc": 0.8733065630774155,
+          "pairs": 2666,
+          "positive_labels": 1091
+        },
+        "q7": {
+          "accuracy": 0.8034508627156789,
+          "auroc": 0.8848211599527008,
+          "pairs": 2666,
+          "positive_labels": 1009
+        }
+      },
+      "val": {
+        "q8": {
+          "accuracy": 0.771278590176228,
+          "auroc": 0.8496242714237543,
+          "pairs": 2667,
+          "positive_labels": 1148
+        }
+      }
+    },
+    "epoch": 50,
+    "epoch_seconds": 2.726994037628174,
+    "global_step": 2100,
+    "lr": 0.0,
+    "train_loss": 0.4818446657487324
+  },
+  "run_dir": "artifacts/v0_q4_q9_jax_merged/model_runs_q_holdout_cuda/20260414T200306Z_q-holdout_a2_seed20260308",
+  "scalar_baselines": {
+    "joined_gbdt_test_auroc": 0.713495756718529,
+    "pair_gbdt_test_auroc": 0.5925731966053749
+  },
+  "started_training_at": "2026-04-14T20:03:27.673634+00:00",
+  "status": "completed"
+}

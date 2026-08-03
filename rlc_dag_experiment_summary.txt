@@ -1,0 +1,190 @@
+RLC-DAG Model 1.1 Experimental Summary
+======================================
+
+Dataset
+-------
+Artifact root:
+  artifacts/v0_q4_q9_jax_merged
+
+Training target:
+  ranking_pairs.parquet
+  status == accepted
+  existing pair split only; no random resplit
+
+Accepted ranking pairs:
+  train: 11200
+  val:   2390
+  test:  2410
+
+
+1. Scalar Leakage Audit
+-----------------------
+Pair-table deltas only:
+  Features: delta_gate_count, delta_two_qubit_count, delta_depth
+  Test accuracy: 0.6029
+  Test AUROC:    0.5926
+  q8 AUROC:      0.6129
+  q9 AUROC:      0.5706
+
+Joined scalar DAG summaries:
+  Test accuracy: 0.6664
+  Test AUROC:    0.7135
+  q8 AUROC:      0.7266
+  q9 AUROC:      0.7250
+
+Interpretation:
+  The trivial size shortcut is dead, but scalar structural summaries still
+  carry real signal. The joined scalar GBDT AUROC of 0.7135 is the leakage
+  audit baseline to beat.
+
+
+2. True-Label RLC-DAG Ablation Sweep
+------------------------------------
+All runs used:
+  epochs: 50
+  batch size: 256
+  hidden dim: 128
+  layers: 3
+  heads: 4
+  lr: 3e-4
+  AMP: enabled
+  device: cuda on NVIDIA GeForce RTX 5060 Laptop GPU
+
+Single-seed ablation results:
+  A0 one-hot + SPD:          test AUROC = 0.7865
+  A1 + degree:               test AUROC = 0.8032
+  A2 + lightcone count:      test AUROC = 0.8594
+  A3 + merge flag:           test AUROC = 0.8569
+  A4 + CZ distance buckets:  test AUROC = 0.8305
+
+Interpretation:
+  A0 already learns strong topology from causal SPD. A2 gives the major jump.
+  A3 does not improve over A2. A4 gets worse, likely because current circuits
+  enforce nearest-neighbor CZ gates, making relative distance mostly unhelpful.
+
+
+3. No-Learning Control
+----------------------
+Configuration:
+  A0
+  lr = 0
+  epochs = 1
+
+Result:
+  Train AUROC: 0.4981
+  Val AUROC:   0.5023
+  Test AUROC:  0.4928
+
+Interpretation:
+  Random initialization and architecture prior do not explain the high A0/A2
+  scores. The untrained model is at chance.
+
+
+4. Shuffled-Label Controls
+--------------------------
+Configuration:
+  A0
+  train labels shuffled within q buckets
+  true validation/test labels unchanged
+
+Seeds:
+  1001, 1002, 1003, 1004, 1005
+
+Aggregate:
+  Train AUROC mean: 0.5087
+  Train AUROC std:  0.0051
+  Val AUROC mean:   0.5339
+  Val AUROC std:    0.0321
+  Test AUROC mean:  0.5462
+  Test AUROC std:   0.0454
+
+Interpretation:
+  There is no direct evaluation leak. Random-label training has a weak, noisy
+  drift floor, but it is far below true-label A0/A2 performance.
+
+
+5. Multi-Seed A2 vs A3
+----------------------
+A2 runs:
+  20260414T191501Z_a2_seed20260307
+  20260414T191806Z_a2_seed20260308
+  20260414T192110Z_a2_seed20260309
+
+A2 aggregate:
+  Best val AUROC mean: 0.8577
+  Best val AUROC std:  0.0126
+  Final val AUROC mean: 0.8568
+  Final val AUROC std:  0.0120
+  Test AUROC mean:      0.8604
+  Test AUROC std:       0.0035
+  Test q8 AUROC mean:   0.8553
+  Test q8 AUROC std:    0.0114
+  Test q9 AUROC mean:   0.8676
+  Test q9 AUROC std:    0.0124
+
+A3 runs:
+  20260414T192410Z_a3_seed20260307
+  20260414T192718Z_a3_seed20260308
+  20260414T193026Z_a3_seed20260309
+
+A3 aggregate:
+  Best val AUROC mean: 0.8450
+  Best val AUROC std:  0.0189
+  Final val AUROC mean: 0.8435
+  Final val AUROC std:  0.0189
+  Test AUROC mean:      0.8479
+  Test AUROC std:       0.0161
+  Test q8 AUROC mean:   0.8337
+  Test q8 AUROC std:    0.0205
+  Test q9 AUROC mean:   0.8520
+  Test q9 AUROC std:    0.0154
+
+Interpretation:
+  A2 wins. The merge flag in A3 does not help and increases variance.
+  The useful enrichment is the 3-hop lightcone qubit count.
+
+
+6. Defensible Result
+--------------------
+Primary model:
+  RLC-DAG A2
+
+Headline:
+  RLC-DAG A2 achieves 0.860 +/- 0.003 test AUROC across 3 seeds.
+
+Comparison:
+  Joined scalar GBDT test AUROC:      0.7135
+  A0 true-label test AUROC:           0.7865
+  A2 multi-seed mean test AUROC:      0.8604
+  A0 shuffled-label mean test AUROC:  0.5462
+  A0 no-learning test AUROC:          0.4928
+
+Lift:
+  A2 over joined scalar GBDT:         +0.1469
+  A2 over shuffled-label control:     +0.3142
+
+Conclusion:
+  The result supports learned topological signal. It is not explained by
+  trivial scalar leakage, random initialization, or direct label/evaluation
+  leakage.
+
+
+7. Recommended Next Step
+------------------------
+Freeze A2 as Model 1.1. Do not tune further on the current test split.
+
+Next experiment:
+  q-holdout zero-shot scaling
+
+Split:
+  train: q4-q7
+  val:   q8
+  test:  q9
+
+Purpose:
+  Test whether RLC-DAG extrapolates upward in qubit count, rather than
+  interpolating within mixed-q train/test splits.
+
+Before running:
+  Add a summary script that emits CSV/Markdown tables from model_runs folders.
+  Then add q-holdout split mode to the graph trainer.

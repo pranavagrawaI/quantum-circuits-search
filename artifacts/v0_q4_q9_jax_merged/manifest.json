@@ -1,0 +1,522 @@
+{
+  "created_at": "2026-04-12T10:50:53.486019+00:00",
+  "merged_from": [
+    {
+      "artifact_root": "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q4_q5_jax_full",
+      "circuits_total": 15452,
+      "config": {
+        "artifact_root": "artifacts/v0_q4_q5_jax_full",
+        "bootstrap_iters": 1000,
+        "circuits_per_qubit": 500,
+        "compute_exp1_gold": false,
+        "confidence": 0.95,
+        "exp2_estimate_backend": "numpy",
+        "exp2_gold_backend": "numpy",
+        "exp2_hybrid_min_m": 5000,
+        "exp2_hybrid_min_qubits": 7,
+        "exp2_pair_backend": "numpy",
+        "exp2_reaudit_backend": "numpy",
+        "exp2_tensor_precision": "complex128",
+        "gate_count_max": 40,
+        "gate_count_min": 8,
+        "gaussian_kernel_sigma": 0.01,
+        "global_seed": 20260307,
+        "gold_m": 5000,
+        "gold_subset_size": 60,
+        "include_qubit_8": false,
+        "m_tiers": [
+          200,
+          500,
+          1000
+        ],
+        "margin_floor": 0.005,
+        "max_pair_attempt_factor": 5,
+        "qubits": [
+          4,
+          5
+        ],
+        "screen_equiv_epsilon": 1e-08,
+        "screen_probe_count": 3,
+        "target_accepted_pairs_total": 5334,
+        "test_ratio": 0.15,
+        "train_ratio": 0.7,
+        "uncertain_retry_m_tiers_by_qubits": {
+          "4": [
+            2000,
+            5000
+          ],
+          "5": [
+            2000,
+            5000
+          ]
+        },
+        "val_ratio": 0.15,
+        "window_cz_fraction_cap": 0.25,
+        "window_gate_fraction_cap": 0.2,
+        "window_gate_fraction_cap_by_qubits": {
+          "4": 0.35,
+          "5": 0.25
+        },
+        "window_tiers": [
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "window_tiers_by_qubits": {
+          "4": [
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ]
+          ],
+          "5": [
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ]
+          ]
+        }
+      },
+      "equivalence_pairs_total": 1000,
+      "gold_subset_size": 60,
+      "ranking_pairs_total": 13452,
+      "stages": [
+        "baseline",
+        "build-pairs",
+        "estimate-exp2",
+        "generate-circuits",
+        "gold-audit",
+        "split"
+      ]
+    },
+    {
+      "artifact_root": "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q6_jax_full",
+      "circuits_total": 6001,
+      "config": {
+        "artifact_root": "artifacts/v0_q6_jax_full",
+        "bootstrap_iters": 1000,
+        "circuits_per_qubit": 500,
+        "compute_exp1_gold": false,
+        "confidence": 0.95,
+        "exp2_estimate_backend": "numpy",
+        "exp2_gold_backend": "numpy",
+        "exp2_hybrid_min_m": 5000,
+        "exp2_hybrid_min_qubits": 7,
+        "exp2_pair_backend": "numpy",
+        "exp2_reaudit_backend": "numpy",
+        "exp2_tensor_precision": "complex128",
+        "gate_count_max": 40,
+        "gate_count_min": 8,
+        "gaussian_kernel_sigma": 0.01,
+        "global_seed": 20260307,
+        "gold_m": 5000,
+        "gold_subset_size": 30,
+        "include_qubit_8": false,
+        "m_tiers": [
+          200,
+          500,
+          1000
+        ],
+        "margin_floor": 0.005,
+        "max_pair_attempt_factor": 5,
+        "qubits": [
+          6
+        ],
+        "screen_equiv_epsilon": 1e-08,
+        "screen_probe_count": 3,
+        "target_accepted_pairs_total": 2666,
+        "test_ratio": 0.15,
+        "train_ratio": 0.7,
+        "uncertain_retry_m_tiers_by_qubits": {
+          "6": [
+            2000,
+            5000
+          ]
+        },
+        "val_ratio": 0.15,
+        "window_cz_fraction_cap": 0.25,
+        "window_gate_fraction_cap": 0.2,
+        "window_gate_fraction_cap_by_qubits": {
+          "6": 0.2
+        },
+        "window_tiers": [
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "window_tiers_by_qubits": {
+          "6": [
+            [
+              2,
+              2
+            ],
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ]
+          ]
+        }
+      },
+      "equivalence_pairs_total": 500,
+      "gold_subset_size": 30,
+      "ranking_pairs_total": 5001,
+      "stages": [
+        "baseline",
+        "build-pairs",
+        "estimate-exp2",
+        "generate-circuits",
+        "gold-audit",
+        "split"
+      ]
+    },
+    {
+      "artifact_root": "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q7_jax_full",
+      "circuits_total": 5303,
+      "config": {
+        "artifact_root": "artifacts/v0_q7_jax_full",
+        "bootstrap_iters": 1000,
+        "circuits_per_qubit": 500,
+        "compute_exp1_gold": false,
+        "confidence": 0.95,
+        "exp2_estimate_backend": "numpy",
+        "exp2_gold_backend": "jax",
+        "exp2_hybrid_min_m": 5000,
+        "exp2_hybrid_min_qubits": 7,
+        "exp2_pair_backend": "jax",
+        "exp2_reaudit_backend": "jax",
+        "exp2_tensor_precision": "complex64",
+        "gate_count_max": 40,
+        "gate_count_min": 8,
+        "gaussian_kernel_sigma": 0.01,
+        "global_seed": 20260307,
+        "gold_m": 5000,
+        "gold_subset_size": 30,
+        "include_qubit_8": false,
+        "m_tiers": [
+          200,
+          500,
+          1000
+        ],
+        "margin_floor": 0.005,
+        "max_pair_attempt_factor": 5,
+        "qubits": [
+          7
+        ],
+        "screen_equiv_epsilon": 1e-08,
+        "screen_probe_count": 3,
+        "target_accepted_pairs_total": 2666,
+        "test_ratio": 0.15,
+        "train_ratio": 0.7,
+        "uncertain_retry_m_tiers_by_qubits": {
+          "7": [
+            2000,
+            5000
+          ]
+        },
+        "val_ratio": 0.15,
+        "window_cz_fraction_cap": 0.25,
+        "window_gate_fraction_cap": 0.2,
+        "window_gate_fraction_cap_by_qubits": {
+          "7": 0.25
+        },
+        "window_tiers": [
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "window_tiers_by_qubits": {
+          "7": [
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ],
+            [
+              4,
+              2
+            ]
+          ]
+        }
+      },
+      "equivalence_pairs_total": 500,
+      "gold_subset_size": 30,
+      "ranking_pairs_total": 4303,
+      "stages": [
+        "baseline",
+        "build-pairs",
+        "estimate-exp2",
+        "generate-circuits",
+        "gold-audit",
+        "split"
+      ]
+    },
+    {
+      "artifact_root": "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q8_jax_full",
+      "circuits_total": 5476,
+      "config": {
+        "artifact_root": "artifacts/v0_q8_jax_full",
+        "bootstrap_iters": 1000,
+        "circuits_per_qubit": 500,
+        "compute_exp1_gold": false,
+        "confidence": 0.95,
+        "exp2_estimate_backend": "numpy",
+        "exp2_gold_backend": "jax",
+        "exp2_hybrid_min_m": 5000,
+        "exp2_hybrid_min_qubits": 7,
+        "exp2_pair_backend": "jax",
+        "exp2_reaudit_backend": "jax",
+        "exp2_tensor_precision": "complex64",
+        "gate_count_max": 40,
+        "gate_count_min": 8,
+        "gaussian_kernel_sigma": 0.01,
+        "global_seed": 20260307,
+        "gold_m": 5000,
+        "gold_subset_size": 30,
+        "include_qubit_8": false,
+        "m_tiers": [
+          200,
+          500,
+          1000
+        ],
+        "margin_floor": 0.005,
+        "max_pair_attempt_factor": 5,
+        "qubits": [
+          8
+        ],
+        "screen_equiv_epsilon": 1e-08,
+        "screen_probe_count": 3,
+        "target_accepted_pairs_total": 2667,
+        "test_ratio": 0.15,
+        "train_ratio": 0.7,
+        "uncertain_retry_m_tiers_by_qubits": {
+          "8": [
+            2000,
+            5000
+          ]
+        },
+        "val_ratio": 0.15,
+        "window_cz_fraction_cap": 0.25,
+        "window_gate_fraction_cap": 0.2,
+        "window_gate_fraction_cap_by_qubits": {
+          "8": 0.25
+        },
+        "window_tiers": [
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "window_tiers_by_qubits": {
+          "8": [
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ],
+            [
+              4,
+              2
+            ],
+            [
+              4,
+              3
+            ]
+          ]
+        }
+      },
+      "equivalence_pairs_total": 500,
+      "gold_subset_size": 30,
+      "ranking_pairs_total": 4476,
+      "stages": [
+        "baseline",
+        "build-pairs",
+        "estimate-exp2",
+        "generate-circuits",
+        "gold-audit",
+        "split"
+      ]
+    },
+    {
+      "artifact_root": "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q9_jax_full",
+      "circuits_total": 5592,
+      "config": {
+        "artifact_root": "artifacts/v0_q9_jax_full",
+        "bootstrap_iters": 1000,
+        "circuits_per_qubit": 500,
+        "compute_exp1_gold": false,
+        "confidence": 0.95,
+        "exp2_estimate_backend": "numpy",
+        "exp2_gold_backend": "jax",
+        "exp2_hybrid_min_m": 5000,
+        "exp2_hybrid_min_qubits": 7,
+        "exp2_pair_backend": "jax",
+        "exp2_reaudit_backend": "jax",
+        "exp2_tensor_precision": "complex64",
+        "gate_count_max": 40,
+        "gate_count_min": 8,
+        "gaussian_kernel_sigma": 0.01,
+        "global_seed": 20260307,
+        "gold_m": 5000,
+        "gold_subset_size": 30,
+        "include_qubit_8": false,
+        "m_tiers": [
+          200,
+          500,
+          1000
+        ],
+        "margin_floor": 0.005,
+        "max_pair_attempt_factor": 5,
+        "qubits": [
+          9
+        ],
+        "screen_equiv_epsilon": 1e-08,
+        "screen_probe_count": 3,
+        "target_accepted_pairs_total": 2667,
+        "test_ratio": 0.15,
+        "train_ratio": 0.7,
+        "uncertain_retry_m_tiers_by_qubits": {
+          "9": [
+            2000,
+            5000
+          ]
+        },
+        "val_ratio": 0.15,
+        "window_cz_fraction_cap": 0.25,
+        "window_gate_fraction_cap": 0.2,
+        "window_gate_fraction_cap_by_qubits": {
+          "9": 0.25
+        },
+        "window_tiers": [
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "window_tiers_by_qubits": {
+          "9": [
+            [
+              3,
+              2
+            ],
+            [
+              3,
+              3
+            ],
+            [
+              4,
+              2
+            ],
+            [
+              4,
+              3
+            ]
+          ]
+        }
+      },
+      "equivalence_pairs_total": 500,
+      "gold_subset_size": 30,
+      "ranking_pairs_total": 4592,
+      "stages": [
+        "baseline",
+        "build-pairs",
+        "estimate-exp2",
+        "generate-circuits",
+        "gold-audit",
+        "split"
+      ]
+    }
+  ],
+  "stages": {
+    "merge-shards": {
+      "circuits_total": 37824,
+      "completed_at": "2026-04-12T10:50:53.486030+00:00",
+      "equivalence_pairs_total": 3000,
+      "gold_subset_size": 180,
+      "ranking_pairs_total": 31824,
+      "source_artifact_roots": [
+        "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q4_q5_jax_full",
+        "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q6_jax_full",
+        "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q7_jax_full",
+        "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q8_jax_full",
+        "/home/hipra/projects/quantum-circuits-search/artifacts/v0_q9_jax_full"
+      ]
+    }
+  }
+}

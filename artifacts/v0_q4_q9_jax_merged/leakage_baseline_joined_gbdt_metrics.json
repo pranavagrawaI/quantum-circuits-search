@@ -1,0 +1,168 @@
+{
+  "accepted_only": true,
+  "artifact_root": "artifacts/v0_q4_q9_jax_merged",
+  "artifact_row_counts": {
+    "circuits.parquet": 37824,
+    "equivalence_pairs.parquet": 3000,
+    "gold_subset.parquet": 180,
+    "ranking_pairs.parquet": 31824
+  },
+  "by_split": {
+    "test": {
+      "accuracy": 0.6663900414937759,
+      "auroc": 0.713495756718529,
+      "pairs": 2410,
+      "positive_labels": 1010
+    },
+    "train": {
+      "accuracy": 0.6873214285714285,
+      "auroc": 0.7316699137741677,
+      "pairs": 11200,
+      "positive_labels": 4417
+    },
+    "val": {
+      "accuracy": 0.6476987447698744,
+      "auroc": 0.6911816796945458,
+      "pairs": 2390,
+      "positive_labels": 977
+    }
+  },
+  "by_split_q": {
+    "test": {
+      "q4": {
+        "accuracy": 0.6839506172839506,
+        "auroc": 0.7323465023928317,
+        "pairs": 405,
+        "positive_labels": 161
+      },
+      "q5": {
+        "accuracy": 0.6325,
+        "auroc": 0.698961851156973,
+        "pairs": 400,
+        "positive_labels": 195
+      },
+      "q6": {
+        "accuracy": 0.675,
+        "auroc": 0.7335367109463495,
+        "pairs": 400,
+        "positive_labels": 166
+      },
+      "q7": {
+        "accuracy": 0.6634146341463415,
+        "auroc": 0.6821485463958582,
+        "pairs": 410,
+        "positive_labels": 162
+      },
+      "q8": {
+        "accuracy": 0.6759493670886076,
+        "auroc": 0.7265529028467661,
+        "pairs": 395,
+        "positive_labels": 158
+      },
+      "q9": {
+        "accuracy": 0.6675,
+        "auroc": 0.7249717775041051,
+        "pairs": 400,
+        "positive_labels": 168
+      }
+    },
+    "train": {
+      "q4": {
+        "accuracy": 0.70915907873594,
+        "auroc": 0.7401402366243326,
+        "pairs": 1867,
+        "positive_labels": 668
+      },
+      "q5": {
+        "accuracy": 0.7102303160149973,
+        "auroc": 0.7667053255967599,
+        "pairs": 1867,
+        "positive_labels": 744
+      },
+      "q6": {
+        "accuracy": 0.6779206859592711,
+        "auroc": 0.7292647494174721,
+        "pairs": 1866,
+        "positive_labels": 752
+      },
+      "q7": {
+        "accuracy": 0.6845781837721655,
+        "auroc": 0.7142820228866741,
+        "pairs": 1861,
+        "positive_labels": 700
+      },
+      "q8": {
+        "accuracy": 0.6757478632478633,
+        "auroc": 0.7285684043028363,
+        "pairs": 1872,
+        "positive_labels": 808
+      },
+      "q9": {
+        "accuracy": 0.6663095875736476,
+        "auroc": 0.7107651724509205,
+        "pairs": 1867,
+        "positive_labels": 745
+      }
+    },
+    "val": {
+      "q4": {
+        "accuracy": 0.6329113924050633,
+        "auroc": 0.6497731323934532,
+        "pairs": 395,
+        "positive_labels": 153
+      },
+      "q5": {
+        "accuracy": 0.6325,
+        "auroc": 0.7099290780141845,
+        "pairs": 400,
+        "positive_labels": 165
+      },
+      "q6": {
+        "accuracy": 0.675,
+        "auroc": 0.7192839499885412,
+        "pairs": 400,
+        "positive_labels": 173
+      },
+      "q7": {
+        "accuracy": 0.6481012658227848,
+        "auroc": 0.6936581084046523,
+        "pairs": 395,
+        "positive_labels": 147
+      },
+      "q8": {
+        "accuracy": 0.645,
+        "auroc": 0.684784252444803,
+        "pairs": 400,
+        "positive_labels": 182
+      },
+      "q9": {
+        "accuracy": 0.6525,
+        "auroc": 0.6875442321302194,
+        "pairs": 400,
+        "positive_labels": 157
+      }
+    }
+  },
+  "feature_columns": [
+    "delta_num_qubits",
+    "delta_gate_count",
+    "delta_depth",
+    "delta_single_qubit_count",
+    "delta_two_qubit_count",
+    "delta_dag_nodes",
+    "delta_dag_edges",
+    "delta_dag_density",
+    "delta_dag_in_degree_mean_norm",
+    "delta_dag_in_degree_max_norm",
+    "delta_dag_out_degree_mean_norm",
+    "delta_dag_out_degree_max_norm",
+    "delta_layer_width_mean_norm",
+    "delta_layer_width_max_norm",
+    "delta_path_depth_mean_norm",
+    "delta_path_depth_std_norm"
+  ],
+  "feature_set": "joined",
+  "model": "gbdt",
+  "output": "artifacts/v0_q4_q9_jax_merged/leakage_baseline_joined_gbdt_metrics.json",
+  "train_pairs": 11200
+}
